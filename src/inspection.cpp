@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QMimeDatabase>
 #include <QPromise>
 #include <QSet>
@@ -16,6 +17,7 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <optional>
 #include <vector>
 
 Inspection::Inspection(QObject *parent) : QObject(parent) {}
@@ -142,20 +144,56 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
     };
 
     // An item inside another one asked about (a folder and a file in it,
-    // both found by a search) is counted with that one, not again. Compared
-    // where links lead, as that's what's counted.
+    // both found by a search) is counted with that one, not again, but only
+    // when that one's count reaches it: not past a drive mounted between
+    // them. Compared where links lead, as that's what's counted, each item
+    // against the folders above it, so a long selection stays quick.
     QStringList where;
+    QSet<QString> asked;
     for (const QString &path : paths) {
+        if (stop)
+            return totals;
         const QString real = QFileInfo(path).canonicalFilePath();
         where.append(real.isEmpty() ? QFileInfo(path).absoluteFilePath() : real);
+        asked.insert(where.last());
     }
+    // Each folder's drive, read once however many items are in it.
+    QHash<QString, dev_t> drives;
+    const auto driveOf = [&](const QString &folder) -> std::optional<dev_t> {
+        const auto known = drives.constFind(folder);
+        if (known != drives.cend())
+            return *known;
+        struct stat st{};
+        if (::stat(QFile::encodeName(folder).constData(), &st) != 0)
+            return std::nullopt;
+        drives.insert(folder, st.st_dev);
+        return st.st_dev;
+    };
     QStringList tops;
+    QSet<QString> taken;
     for (qsizetype i = 0; i < paths.size(); ++i) {
-        bool inside = false;
-        for (qsizetype j = 0; j < paths.size() && !inside; ++j)
-            inside = j != i && (where[i].startsWith(where[j] + '/') || (where[i] == where[j] && j < i)
-                                || (where[j] == QStringLiteral("/") && where[i] != where[j]));
-        if (!inside)
+        if (stop)
+            return totals;
+        // The same item twice counts once.
+        if (taken.contains(where[i]))
+            continue;
+        taken.insert(where[i]);
+        // Up through the folders above it while they're all on the drive
+        // of the folder it's in: a count started in any of them goes down
+        // through the rest to it.
+        bool reached = false;
+        QString folder = where[i];
+        const std::optional<dev_t> drive = driveOf(QFileInfo(folder).path());
+        // A drive's own top folder is listed in the folder it's mounted
+        // on, but a count there doesn't go into it.
+        const bool mounted = driveOf(folder) != drive;
+        while (drive && !mounted && folder != QStringLiteral("/") && !reached) {
+            folder = QFileInfo(folder).path();
+            if (driveOf(folder) != drive)
+                break;
+            reached = asked.contains(folder);
+        }
+        if (!reached)
             tops.append(paths[i]);
     }
 

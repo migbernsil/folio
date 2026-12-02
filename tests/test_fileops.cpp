@@ -4267,6 +4267,20 @@ private slots:
         QCOMPARE(overlap.files, folder.files);
         QCOMPARE(overlap.folders, folder.folders);
 
+        // Many items in one folder, none inside another, are all counted.
+        QVERIFY(QDir(home.path()).mkdir("many"));
+        QStringList many;
+        for (int i = 0; i < 2000; ++i) {
+            many.append(home.filePath(QString("many/%1.txt").arg(i)));
+            write(many.last(), "ab");
+        }
+        QElapsedTimer quick;
+        quick.start();
+        const Inspection::Totals siblings = Inspection::measure(many, go);
+        QCOMPARE(siblings.files, qint64(2000));
+        QCOMPARE(siblings.bytes, qint64(4000));
+        QVERIFY2(quick.elapsed() < 2000, qPrintable(QString::number(quick.elapsed())));
+
         // A link asked about counts as what it leads to: a folder with all
         // it holds, a file at its size. A link that leads nowhere is itself.
         QVERIFY(QFile::link(home.filePath("photos"), home.filePath("photos-link")));
