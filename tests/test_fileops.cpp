@@ -4229,6 +4229,73 @@ private slots:
         QCOMPARE(obj->property("loadedCount").toInt(), 2);
         QCOMPARE(model->rowCount(), 2);
     }
+
+    void inspectionAddsUpWhatFoldersHold()
+    {
+        // A folder's size is all it holds, counted once for a file linked
+        // in twice, never through a link, and without the folder itself.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("photos/2026/may"));
+        write(home.filePath("photos/a.jpg"), QByteArray(1000, 'a'));
+        write(home.filePath("photos/2026/b.jpg"), QByteArray(2500, 'b'));
+        write(home.filePath("photos/2026/may/c.jpg"), QByteArray(500, 'c'));
+        QVERIFY(::link(QFile::encodeName(home.filePath("photos/2026/b.jpg")).constData(),
+                       QFile::encodeName(home.filePath("photos/2026/may/b-again.jpg")).constData()) == 0);
+        write(home.filePath("elsewhere.bin"), QByteArray(9000, 'x'));
+        QVERIFY(QFile::link(home.filePath("elsewhere.bin"), home.filePath("photos/link")));
+
+        const std::atomic<bool> go = false;
+        // A link takes the room of where it points, written out.
+        const qint64 link = QFile::encodeName(home.filePath("elsewhere.bin")).size();
+        const Inspection::Totals folder = Inspection::measure({home.filePath("photos")}, go);
+        QCOMPARE(folder.bytes, 4000 + link);
+        QCOMPARE(folder.files, qint64(5)); // a, b, c, b again, and the link
+        QCOMPARE(folder.folders, qint64(2));
+        QCOMPARE(folder.unreadable, qint64(0));
+
+        // Several items count themselves too, folders and files alike.
+        const Inspection::Totals both = Inspection::measure({home.filePath("photos"), home.filePath("elsewhere.bin")}, go);
+        QCOMPARE(both.bytes, 13000 + link);
+        QCOMPARE(both.files, qint64(6));
+        QCOMPARE(both.folders, qint64(3));
+
+        // Stopped, it counts no further.
+        const std::atomic<bool> stopped = true;
+        QCOMPARE(Inspection::measure({home.filePath("photos")}, stopped).files, qint64(0));
+    }
+
+    void inspectionReadsOneItem()
+    {
+        QTemporaryDir home;
+        const QString file = home.filePath("notes.txt");
+        write(file, "hello");
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 04751) == 0);
+        QVERIFY(QFile::link(file, home.filePath("shortcut")));
+        QVERIFY(QFile::link(home.filePath("gone"), home.filePath("dangling")));
+
+        const QVariantMap facts = Inspection::read(file);
+        QCOMPARE(facts.value("name").toString(), QString("notes.txt"));
+        QCOMPARE(facts.value("location").toString(), QDir(home.path()).absolutePath());
+        QCOMPARE(facts.value("size").toLongLong(), qint64(5));
+        QCOMPARE(facts.value("mime").toString(), QString("text/plain"));
+        QCOMPARE(facts.value("permissions").toString(), QString("rwsr-x--x"));
+        QCOMPARE(facts.value("octal").toString(), QString("4751"));
+        QCOMPARE(facts.value("owner").toString(), QString::fromLocal8Bit(qgetenv("USER")));
+        QVERIFY(facts.value("modified").toDateTime().isValid());
+        QVERIFY(!facts.value("isDir").toBool());
+
+        const QVariantMap link = Inspection::read(home.filePath("shortcut"));
+        QVERIFY(link.value("isLink").toBool());
+        QCOMPARE(link.value("linkTarget").toString(), file);
+        QCOMPARE(link.value("size").toLongLong(), qint64(5));
+
+        const QVariantMap broken = Inspection::read(home.filePath("dangling"));
+        QVERIFY(broken.value("brokenLink").toBool());
+        QCOMPARE(broken.value("mime").toString(), QString("inode/symlink"));
+
+        QVERIFY(Inspection::read(home.filePath("never")).value("missing").toBool());
+        QVERIFY(Inspection::read(home.path()).value("isDir").toBool());
+    }
 };
 
 QTEST_MAIN(FileOpsTests)

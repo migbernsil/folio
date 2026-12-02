@@ -1,0 +1,276 @@
+#include "inspection.h"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QMimeDatabase>
+#include <QPromise>
+#include <QSet>
+#include <QThreadPool>
+#include <QtConcurrent>
+#include <dirent.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+Inspection::Inspection(QObject *parent) : QObject(parent) {}
+
+Inspection::~Inspection() {
+    if (m_stop)
+        *m_stop = true;
+}
+
+QString Inspection::octal(uint mode) {
+    return QStringLiteral("%1").arg(mode & 07777, 4, 8, QLatin1Char('0'));
+}
+
+// As ls writes them, as the details column does: read, write and run for
+// the owner, the group and everyone, with the setuid, setgid and sticky
+// bits in the run places.
+QString Inspection::symbolic(uint mode) {
+    const auto run = [mode](uint x, uint special, char set, char setOnly) {
+        return mode & special ? (mode & x ? set : setOnly) : (mode & x ? 'x' : '-');
+    };
+    const char text[] = {mode & S_IRUSR ? 'r' : '-', mode & S_IWUSR ? 'w' : '-', run(S_IXUSR, S_ISUID, 's', 'S'),
+                         mode & S_IRGRP ? 'r' : '-', mode & S_IWGRP ? 'w' : '-', run(S_IXGRP, S_ISGID, 's', 'S'),
+                         mode & S_IROTH ? 'r' : '-', mode & S_IWOTH ? 'w' : '-', run(S_IXOTH, S_ISVTX, 't', 'T'), 0};
+    return QString::fromLatin1(text);
+}
+
+static QString userName(uid_t uid) {
+    struct passwd entry{}, *found = nullptr;
+    char buffer[4096];
+    if (::getpwuid_r(uid, &entry, buffer, sizeof buffer, &found) == 0 && found)
+        return QString::fromLocal8Bit(found->pw_name);
+    return QString::number(uid);
+}
+
+static QString groupName(gid_t gid) {
+    struct group entry{}, *found = nullptr;
+    char buffer[4096];
+    if (::getgrgid_r(gid, &entry, buffer, sizeof buffer, &found) == 0 && found)
+        return QString::fromLocal8Bit(found->gr_name);
+    return QString::number(gid);
+}
+
+static QDateTime stamp(const struct statx_timestamp &t) {
+    return QDateTime::fromMSecsSinceEpoch(t.tv_sec * 1000LL + t.tv_nsec / 1000000LL);
+}
+
+QVariantMap Inspection::read(const QString &path) {
+    QVariantMap facts;
+    facts.insert("path", path);
+    const QFileInfo info(path);
+    facts.insert("name", info.fileName());
+    facts.insert("location", info.absolutePath());
+    const QByteArray encoded = QFile::encodeName(path);
+    const unsigned wanted = STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID | STATX_SIZE | STATX_ATIME
+                            | STATX_MTIME | STATX_CTIME | STATX_BTIME;
+
+    // A link is described by what it leads to, as the details column does,
+    // and says where that is; one that leads nowhere by itself.
+    struct statx link{};
+    if (::statx(AT_FDCWD, encoded.constData(), AT_SYMLINK_NOFOLLOW, STATX_TYPE, &link) != 0) {
+        facts.insert("missing", true);
+        return facts;
+    }
+    if (S_ISLNK(link.stx_mode)) {
+        facts.insert("isLink", true);
+        facts.insert("linkTarget", info.symLinkTarget().isEmpty() ? info.readSymLink() : info.symLinkTarget());
+    }
+    struct statx stx{};
+    if (::statx(AT_FDCWD, encoded.constData(), 0, wanted, &stx) != 0) {
+        if (::statx(AT_FDCWD, encoded.constData(), AT_SYMLINK_NOFOLLOW, wanted, &stx) != 0)
+            return facts;
+        facts.insert("brokenLink", true);
+    }
+    const bool isDir = S_ISDIR(stx.stx_mode);
+    facts.insert("isDir", isDir);
+    facts.insert("mime", facts.value("brokenLink").toBool() ? QStringLiteral("inode/symlink")
+                         : isDir ? QStringLiteral("inode/directory")
+                                 : QMimeDatabase().mimeTypeForFile(path).name());
+    if (!isDir)
+        facts.insert("size", qint64(stx.stx_size));
+    if (stx.stx_mask & STATX_MODE) {
+        facts.insert("permissions", symbolic(stx.stx_mode));
+        facts.insert("octal", octal(stx.stx_mode));
+    }
+    if (stx.stx_mask & STATX_UID)
+        facts.insert("owner", userName(stx.stx_uid));
+    if (stx.stx_mask & STATX_GID)
+        facts.insert("group", groupName(stx.stx_gid));
+    if (stx.stx_mask & STATX_BTIME)
+        facts.insert("created", stamp(stx.stx_btime));
+    if (stx.stx_mask & STATX_MTIME)
+        facts.insert("modified", stamp(stx.stx_mtime));
+    if (stx.stx_mask & STATX_ATIME)
+        facts.insert("accessed", stamp(stx.stx_atime));
+    // Whether the files in it, or it, could be changed by whoever's looking.
+    facts.insert("writable", ::access(encoded.constData(), W_OK) == 0);
+    return facts;
+}
+
+Inspection::Totals Inspection::measure(const QStringList &paths, const std::atomic<bool> &stop,
+                                       const std::function<void(const Totals &)> &report) {
+    Totals totals;
+    // A file linked in twice (hard links) takes its room once.
+    QSet<QPair<dev_t, ino_t>> seen;
+    QElapsedTimer clock;
+    clock.start();
+    const auto add = [&](const struct stat &st, bool counted) {
+        if (S_ISDIR(st.st_mode)) {
+            if (counted)
+                ++totals.folders;
+            totals.onDisk += qint64(st.st_blocks) * 512;
+            return;
+        }
+        if (counted)
+            ++totals.files;
+        if (st.st_nlink > 1) {
+            const auto key = qMakePair(st.st_dev, st.st_ino);
+            if (seen.contains(key))
+                return;
+            seen.insert(key);
+        }
+        totals.bytes += st.st_size;
+        totals.onDisk += qint64(st.st_blocks) * 512;
+    };
+
+    for (const QString &path : paths) {
+        if (stop)
+            break;
+        const QByteArray top = QFile::encodeName(path);
+        struct stat st{};
+        if (::lstat(top.constData(), &st) != 0) {
+            ++totals.unreadable;
+            continue;
+        }
+        // One folder asked about is what holds the rest, not one of them.
+        add(st, paths.size() > 1 || !S_ISDIR(st.st_mode));
+        if (!S_ISDIR(st.st_mode))
+            continue;
+        const dev_t drive = st.st_dev;
+        std::vector<QByteArray> folders{top};
+        while (!folders.empty() && !stop) {
+            const QByteArray folder = std::move(folders.back());
+            folders.pop_back();
+            DIR *dir = ::opendir(folder.constData());
+            if (!dir) {
+                ++totals.unreadable;
+                continue;
+            }
+            const int fd = ::dirfd(dir);
+            while (const dirent *entry = ::readdir(dir)) {
+                if (stop)
+                    break;
+                const char *name = entry->d_name;
+                if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)))
+                    continue;
+                struct stat child{};
+                if (::fstatat(fd, name, &child, AT_SYMLINK_NOFOLLOW) != 0) {
+                    ++totals.unreadable;
+                    continue;
+                }
+                add(child, true);
+                if (S_ISDIR(child.st_mode) && child.st_dev == drive)
+                    folders.push_back(folder + '/' + name);
+            }
+            ::closedir(dir);
+            if (report && clock.elapsed() >= 150) {
+                report(totals);
+                clock.restart();
+            }
+        }
+    }
+    return totals;
+}
+
+void Inspection::setMeasuring(bool measuring) {
+    if (measuring == m_measuring)
+        return;
+    m_measuring = measuring;
+    emit measuringChanged();
+}
+
+void Inspection::apply(const Totals &totals, bool done) {
+    m_facts.insert("bytes", totals.bytes);
+    m_facts.insert("onDisk", totals.onDisk);
+    m_facts.insert("files", totals.files);
+    m_facts.insert("folders", totals.folders);
+    m_facts.insert("unreadable", totals.unreadable);
+    m_facts.insert("measured", done);
+    emit factsChanged();
+    if (done)
+        setMeasuring(false);
+}
+
+void Inspection::setPaths(const QStringList &paths) {
+    if (paths == m_paths)
+        return;
+    m_paths = paths;
+    if (m_stop)
+        *m_stop = true;
+    m_stop = std::make_shared<std::atomic<bool>>(false);
+    m_facts = {{"count", int(paths.size())}};
+    emit pathsChanged();
+    emit factsChanged();
+    if (paths.isEmpty()) {
+        setMeasuring(false);
+        return;
+    }
+    setMeasuring(true);
+
+    // What's read of the items first, then the totals as they grow, each a
+    // result of its own: a stopped count's results never arrive, as its
+    // watcher goes with the next one.
+    struct Step {
+        QVariantMap facts;
+        Totals totals;
+        bool done = false;
+    };
+    // A thread or two of their own: a count stuck on a mount that stopped
+    // answering never holds up listing folders, and is never waited for on
+    // quitting.
+    static QThreadPool *const counting = [] {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(2);
+        return pool;
+    }();
+    auto *watcher = new QFutureWatcher<Step>(this);
+    connect(this, &Inspection::pathsChanged, watcher, &QObject::deleteLater);
+    connect(watcher, &QFutureWatcherBase::resultReadyAt, this, [this, watcher](int index) {
+        const Step step = watcher->resultAt(index);
+        if (!step.facts.isEmpty()) {
+            m_facts.insert(step.facts);
+            emit factsChanged();
+            return;
+        }
+        apply(step.totals, step.done);
+    });
+    connect(watcher, &QFutureWatcherBase::finished, watcher, &QObject::deleteLater);
+    watcher->setFuture(QtConcurrent::run(counting, [paths, stop = m_stop](QPromise<Step> &promise) {
+        QVariantMap facts;
+        if (paths.size() == 1) {
+            facts = read(paths.first());
+        } else {
+            // Several share a location only when they're all in one folder.
+            QString location = QFileInfo(paths.first()).absolutePath();
+            for (const QString &path : paths)
+                if (QFileInfo(path).absolutePath() != location)
+                    location.clear();
+            facts.insert("location", location);
+        }
+        facts.insert("count", int(paths.size()));
+        promise.addResult(Step{facts, {}, false});
+        const Totals totals = measure(paths, *stop, [&](const Totals &sofar) {
+            promise.addResult(Step{{}, sofar, false});
+        });
+        if (!*stop)
+            promise.addResult(Step{{}, totals, true});
+    }));
+}

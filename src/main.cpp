@@ -18,6 +18,7 @@
 #include "dragpicture.h"
 #include "filemanager1.h"
 #include "foldermodel.h"
+#include "inspection.h"
 #include "kineticscroll.h"
 #include "places.h"
 #include "plugins.h"
@@ -157,6 +158,8 @@ static void setUp(QGuiApplication &app) {
     qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
     qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
     qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
+    // What Properties reads of the items it shows.
+    qmlRegisterType<Inspection>("Folio", 1, 0, "Inspection");
 }
 
 // `folio preview [--hidden] [--sort name|kind|modified|oldest|size] [--follow] FILE`:
