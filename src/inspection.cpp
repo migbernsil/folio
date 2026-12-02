@@ -163,8 +163,10 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         const auto known = drives.constFind(folder);
         if (known != drives.cend())
             return *known;
+        // A link that leads nowhere is on the drive it's written on.
+        const QByteArray encoded = QFile::encodeName(folder);
         struct stat st{};
-        if (::stat(QFile::encodeName(folder).constData(), &st) != 0)
+        if (::stat(encoded.constData(), &st) != 0 && ::lstat(encoded.constData(), &st) != 0)
             return std::nullopt;
         drives.insert(folder, st.st_dev);
         return st.st_dev;

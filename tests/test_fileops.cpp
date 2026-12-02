@@ -4294,6 +4294,15 @@ private slots:
         QCOMPARE(dangling.files, qint64(1));
         QCOMPARE(dangling.unreadable, qint64(0));
 
+        // A link that leads nowhere, inside a folder also asked about,
+        // counts once, with the folder.
+        QVERIFY(QFile::link(home.filePath("gone"), home.filePath("photos/2026/dangling")));
+        const Inspection::Totals withLink = Inspection::measure({home.filePath("photos")}, go);
+        const Inspection::Totals linkToo = Inspection::measure(
+            {home.filePath("photos"), home.filePath("photos/2026/dangling")}, go);
+        QCOMPARE(linkToo.files, withLink.files);
+        QCOMPARE(linkToo.bytes, withLink.bytes);
+
         // Stopped, it counts no further.
         const std::atomic<bool> stopped = true;
         QCOMPARE(Inspection::measure({home.filePath("photos")}, stopped).files, qint64(0));
