@@ -141,17 +141,38 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         totals.onDisk += qint64(st.st_blocks) * 512;
     };
 
+    // An item inside another one asked about (a folder and a file in it,
+    // both found by a search) is counted with that one, not again. Compared
+    // where links lead, as that's what's counted.
+    QStringList where;
     for (const QString &path : paths) {
+        const QString real = QFileInfo(path).canonicalFilePath();
+        where.append(real.isEmpty() ? QFileInfo(path).absoluteFilePath() : real);
+    }
+    QStringList tops;
+    for (qsizetype i = 0; i < paths.size(); ++i) {
+        bool inside = false;
+        for (qsizetype j = 0; j < paths.size() && !inside; ++j)
+            inside = j != i && (where[i].startsWith(where[j] + '/') || (where[i] == where[j] && j < i)
+                                || (where[j] == QStringLiteral("/") && where[i] != where[j]));
+        if (!inside)
+            tops.append(paths[i]);
+    }
+
+    for (const QString &path : tops) {
         if (stop)
             break;
         const QByteArray top = QFile::encodeName(path);
+        // An item asked about is counted as what it leads to, as Properties
+        // describes it, a link to a folder with all it holds; a link that
+        // leads nowhere as itself. Links inside are never followed.
         struct stat st{};
-        if (::lstat(top.constData(), &st) != 0) {
+        if (::stat(top.constData(), &st) != 0 && ::lstat(top.constData(), &st) != 0) {
             ++totals.unreadable;
             continue;
         }
         // One folder asked about is what holds the rest, not one of them.
-        add(st, paths.size() > 1 || !S_ISDIR(st.st_mode));
+        add(st, tops.size() > 1 || !S_ISDIR(st.st_mode));
         if (!S_ISDIR(st.st_mode))
             continue;
         const dev_t drive = st.st_dev;
@@ -179,12 +200,14 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
                 add(child, true);
                 if (S_ISDIR(child.st_mode) && child.st_dev == drive)
                     folders.push_back(folder + '/' + name);
+                // Within a folder too, so a big or slow one shows it's
+                // getting somewhere.
+                if (report && clock.elapsed() >= 150) {
+                    report(totals);
+                    clock.restart();
+                }
             }
             ::closedir(dir);
-            if (report && clock.elapsed() >= 150) {
-                report(totals);
-                clock.restart();
-            }
         }
     }
     return totals;

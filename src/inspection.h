@@ -41,8 +41,9 @@ public:
     struct Totals {
         qint64 bytes = 0, onDisk = 0, files = 0, folders = 0, unreadable = 0;
     };
-    // Adds up `paths` and all they hold, never following links or leaving
-    // each top item's drive. `report` is called now and then with the
+    // Adds up `paths` and all they hold, each once even when one is inside
+    // another, following the paths themselves when they're links but no
+    // link inside them, and never leaving each top item's drive. `report` is called now and then with the
     // totals so far; the count stops early once `stop` is set. Static, for
     // tests.
     static Totals measure(const QStringList &paths, const std::atomic<bool> &stop,

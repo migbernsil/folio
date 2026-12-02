@@ -4259,6 +4259,27 @@ private slots:
         QCOMPARE(both.files, qint64(6));
         QCOMPARE(both.folders, qint64(3));
 
+        // A file inside a folder also asked about, as a search can list
+        // them, and the same item twice, count once.
+        const Inspection::Totals overlap = Inspection::measure(
+            {home.filePath("photos"), home.filePath("photos/2026/b.jpg"), home.filePath("photos")}, go);
+        QCOMPARE(overlap.bytes, folder.bytes);
+        QCOMPARE(overlap.files, folder.files);
+        QCOMPARE(overlap.folders, folder.folders);
+
+        // A link asked about counts as what it leads to: a folder with all
+        // it holds, a file at its size. A link that leads nowhere is itself.
+        QVERIFY(QFile::link(home.filePath("photos"), home.filePath("photos-link")));
+        const Inspection::Totals viaLink = Inspection::measure({home.filePath("photos-link")}, go);
+        QCOMPARE(viaLink.bytes, folder.bytes);
+        QCOMPARE(viaLink.files, folder.files);
+        QCOMPARE(viaLink.folders, folder.folders);
+        QCOMPARE(Inspection::measure({home.filePath("photos/link")}, go).bytes, qint64(9000));
+        QVERIFY(QFile::link(home.filePath("gone"), home.filePath("dangling")));
+        const Inspection::Totals dangling = Inspection::measure({home.filePath("dangling")}, go);
+        QCOMPARE(dangling.files, qint64(1));
+        QCOMPARE(dangling.unreadable, qint64(0));
+
         // Stopped, it counts no further.
         const std::atomic<bool> stopped = true;
         QCOMPARE(Inspection::measure({home.filePath("photos")}, stopped).files, qint64(0));
