@@ -559,7 +559,7 @@ Rectangle {
                         visible: driveRow.modelData.release !== "" && (driveRow.hovered || hovered || driveRow.keyed)
                         glyph: "eject"
                         text: driveRow.modelData.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
-                        onClicked: places.eject(driveRow.modelData.path)
+                        onClicked: places.eject(driveRow.modelData.path, driveRow.modelData.identity)
                     }
                 }
             }

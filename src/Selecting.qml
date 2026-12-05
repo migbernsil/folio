@@ -65,7 +65,11 @@ QtObject {
             return
         const adding = (modifiers & (Qt.AltModifier | Qt.ControlModifier)) !== 0
         if (modifiers & Qt.ShiftModifier) {
-            backend.folder.selectRange(anchor < 0 ? index : anchor, index, adding)
+            // With no anchor (let go of by a click on empty space), the
+            // range starts here, for the next Shift+click to extend.
+            if (anchor < 0)
+                setAnchor(index)
+            backend.folder.selectRange(anchor, index, adding)
         } else if (adding) {
             backend.folder.toggleSelected(index)
             setAnchor(index)

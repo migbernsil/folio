@@ -2,10 +2,6 @@
 #include "theme.h"
 #include "pathwatch.h"
 
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
 #include <QDir>
 #include <QEvent>
 #include <QFontDatabase>
@@ -126,8 +122,7 @@ Palette readPalette(const QString &path) {
 
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &events)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory),
-      m_liveDesktop(directory.isEmpty()) {
+      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
     m_fontFamily = QGuiApplication::font().family();
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
@@ -351,56 +346,6 @@ void Theme::watchFontConfigs(const QString &rearmPrefix) {
                  false, rearmPrefix);
 }
 
-bool Theme::applyPortalTextScale(const QDBusVariant &value) {
-    QVariant unwrapped = value.variant();
-    // Settings.Read wraps its answer in a second variant; SettingChanged does not.
-    while (unwrapped.userType() == qMetaTypeId<QDBusVariant>())
-        unwrapped = unwrapped.value<QDBusVariant>().variant();
-    bool ok = false;
-    const qreal factor = unwrapped.toDouble(&ok);
-    if (!ok || factor <= 0 || qFuzzyCompare(factor, m_portalTextScale))
-        return false;
-    m_portalTextScale = factor;
-    return true;
-}
-
-void Theme::readPortalTextScale() {
-    // `folio chooser` runs with QT_QPA_PLATFORMTHEME=generic so it never talks
-    // to xdg-desktop-portal while the portal is starting it up; isolated test
-    // Themes (with an explicit directory) stay independent of the host portal.
-    if (!m_liveDesktop || qEnvironmentVariable("QT_QPA_PLATFORMTHEME") == QLatin1String("generic"))
-        return;
-    auto bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected())
-        return;
-    bus.connect(QStringLiteral("org.freedesktop.portal.Desktop"),
-                QStringLiteral("/org/freedesktop/portal/desktop"),
-                QStringLiteral("org.freedesktop.portal.Settings"),
-                QStringLiteral("SettingChanged"),
-                this,
-                SLOT(portalSettingChanged(QString, QString, QDBusVariant)));
-    QDBusMessage call = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.Settings"),
-        QStringLiteral("Read"));
-    call << QStringLiteral("org.gnome.desktop.interface") << QStringLiteral("text-scaling-factor");
-    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
-        watcher->deleteLater();
-        const QDBusPendingReply<QDBusVariant> reply = *watcher;
-        if (reply.isValid() && applyPortalTextScale(reply.value()))
-            readSystemFont(false);
-    });
-}
-
-void Theme::portalSettingChanged(const QString &ns, const QString &key, const QDBusVariant &value) {
-    if (ns != QLatin1String("org.gnome.desktop.interface") || key != QLatin1String("text-scaling-factor"))
-        return;
-    if (applyPortalTextScale(value) && m_followingFont)
-        m_fontDebounce.start();
-}
-
 void Theme::followSystemFont() {
     m_followingFont = true;
     m_fontDebounce.setSingleShot(true);
@@ -435,10 +380,6 @@ void Theme::followSystemFont() {
     connect(&m_fontWatcher, &QFileSystemWatcher::directoryChanged, this, onFontWatchChanged);
     connect(&m_fontWatcher, &QFileSystemWatcher::fileChanged, this, onFontWatchChanged);
 
-    // Non-Omarchy desktops (and resets without shell.toml) scale text through
-    // the xdg-desktop-portal Settings interface.
-    readPortalTextScale();
-
     // The platform theme (qtengine) tells each window when its fonts change.
     qApp->installEventFilter(this);
     // At startup Qt has already loaded the current fontconfig; only live
@@ -461,8 +402,7 @@ qreal Theme::effectiveTextScale(qreal fixedPoints) const {
     if (const qreal scale = shellTextScale(m_directory + "/theme/shell.toml"); scale > 0)
         return scale;
     const qreal points = fixedPoints > 0 ? fixedPoints : designPoints;
-    const qreal factor = m_portalTextScale > 0 ? m_portalTextScale : 1.0;
-    return textScaleFor(points * factor);
+    return textScaleFor(points);
 }
 
 void Theme::readSystemFont(bool reloadConfig) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QColor>
-#include <QDBusVariant>
 #include <QFileSystemWatcher>
 #include <QHash>
 #include <QLocalSocket>
@@ -79,8 +78,7 @@ public:
     // font and through fontFamily and textScale: when the platform theme says
     // it changed (qtengine's font or size), when fontconfig's own choice of it
     // does (omarchy-font-set rewrites ~/.config/fontconfig/fonts.conf), when
-    // Omarchy's display text size changes (~/.config/omarchy/shell.toml), and
-    // when the desktop portal's text-scaling-factor changes.
+    // Omarchy's display text size changes (~/.config/omarchy/shell.toml).
     void followSystemFont();
     // How much to scale text drawn for Omarchy's default size (11pt) to show
     // it at `points`, kept to what Folio's layout holds.
@@ -92,11 +90,6 @@ public:
     // its configuration says now, or `family` when it gives none.
     static QString resolveFamily(const QString &family);
 
-public slots:
-    // Receives org.freedesktop.portal.Settings.SettingChanged for live
-    // text-scaling-factor updates when shell.toml does not pin base-size.
-    void portalSettingChanged(const QString &ns, const QString &key, const QDBusVariant &value);
-
 signals:
     void changed();
     void fontChanged();
@@ -107,14 +100,11 @@ private:
     void reload();
     void refreshRounding();
     void watchFontConfigs(const QString &rearmPrefix = {});
-    void readPortalTextScale();
-    bool applyPortalTextScale(const QDBusVariant &value);
     qreal effectiveTextScale(qreal fixedPoints) const;
     void readSystemFont(bool reloadConfig = true);
     bool eventFilter(QObject *watched, QEvent *event) override;
 
     QString m_directory;
-    bool m_liveDesktop = false;
     QHash<QString, QColor> m_colors;
     bool m_light = false;
     QColor m_lighterBackground;
@@ -135,7 +125,6 @@ private:
     // The fixed font's family as last asked for, and what it resolved to.
     QString m_requestedFamily, m_resolvedFamily;
     qreal m_textScale = 1;
-    qreal m_portalTextScale = 0;
     bool m_followingFont = false;
     bool m_reloadFontconfig = false;
     QFileSystemWatcher m_fontWatcher;

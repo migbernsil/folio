@@ -120,6 +120,7 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
     // By path, for Recents, where two files from different folders can
@@ -265,7 +266,7 @@ private:
     void remember();
     static bool sameListing(const QVector<Entry> &a, const QVector<Entry> &b);
     void setError(const QString &error);
-    void countFolders(quint64 generation);
+    void countFolders(quint64 generation, bool again = false);
 
     QString m_path;
     QVector<Entry> m_entries;
@@ -304,6 +305,12 @@ private:
     // search and folder counts, so work that's been overtaken (more typing,
     // another folder, the model gone) stops early.
     std::shared_ptr<std::atomic<quint64>> m_latest = std::make_shared<std::atomic<quint64>>(0);
+    // The newest folder count's generation, shared with the background count
+    // so a newer recount or navigation cancels an in-flight count at once.
+    quint64 m_countGeneration = 0;
+    std::shared_ptr<std::atomic<quint64>> m_latestCount = std::make_shared<std::atomic<quint64>>(0);
+    // Whether a full recount is deferred (requested while loading) or under way.
+    bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QTimer m_staleClear;

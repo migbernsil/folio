@@ -2018,6 +2018,7 @@ private slots:
                 property alias cursor: folderView.currentIndex
                 FolderList { id: folderView; anchors.fill: parent; Component.onCompleted: focusView() }
                 function clickRow(row, modifiers) { folderView.itemAtIndex(row).clicked(modifiers) }
+                function letGo() { folderView.letGo() }
                 function hasRow(row) { return folderView.itemAtIndex(row) !== null }
                 function rowPath(row) { const it = folderView.itemAtIndex(row); return it ? it.path : "" }
             }
@@ -2103,6 +2104,17 @@ private slots:
         QCOMPARE(folder->selectedCount(), 3);
         QVERIFY(folder->isSelected(0));
         QVERIFY(!folder->isSelected(3));
+
+        // With nothing selected and no cursor (a click on empty space), the
+        // first Shift-click starts the range and the second extends it.
+        folder->clearSelection();
+        QMetaObject::invokeMethod(root.get(), "letGo");
+        QCOMPARE(folder->selectedCount(), 0);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 1), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 1);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 3), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 3);
+        QVERIFY(!folder->isSelected(0));
     }
 
     // Renamed inside a folder opened in the list's tree, an item stays
@@ -2185,6 +2197,244 @@ private slots:
         QTRY_COMPARE(rowHeight(), 32.0);
         QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
         QTRY_COMPARE(rowHeight(), 24.0);
+    }
+
+    // The columns follow the same size step as the list: their rows grow
+    // with Ctrl+=, Ctrl+scroll and shrink with Ctrl+- / Ctrl+0, without
+    // scrolling a scrollable column when Ctrl+wheel is used.
+    void columnRowsFollowTheSizeStep()
+    {
+        QTemporaryDir home, plugins;
+        QDir(home.path()).mkpath("files/00-sub");
+        write(home.filePath("files/00-sub/leaf.txt"), "x");
+        for (int i = 0; i < 60; ++i)
+            write(home.filePath(QString("files/f%1.txt").arg(i, 2, 10, QChar('0'))), "x");
+        Backend backend(home.path());
+        Theme theme(home.filePath("theme"));
+        Places places(home.path());
+        FileOps fileOps;
+        Plugins bundled("en", {plugins.path()}, home.filePath("folio.conf"));
+        Translator translator(home.filePath("language"), home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &bundled);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", &places);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                width: 900; height: 620; visible: true
+                property string viewMode: "columns"
+                property real zoom: 1
+                property bool split: false
+                property bool helpVisible: false
+                property var activePane: null
+                function raise() {}
+                function requestActivate() {}
+                FolderPane { id: pane; anchors.fill: parent; focus: true }
+                Component.onCompleted: activePane = pane
+                readonly property var paneItem: pane
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnSizeTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *pane = root->property("paneItem").value<QObject *>();
+        const QString filesPath = home.filePath("files");
+        const QString subPath = home.filePath("files/00-sub");
+        backend.navigate(filesPath);
+        QTRY_COMPARE(backend.folder()->count(), 61);
+        QCOMPARE(backend.folder()->indexOfPath(subPath), 0);
+        QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
+        QQuickItem *columns = nullptr;
+        for (auto *item : root->findChildren<QQuickItem *>())
+            if (item->metaObject()->indexOfProperty("rowHeight") >= 0
+                && item->metaObject()->indexOfProperty("columnStep") >= 0)
+                columns = item;
+        QVERIFY(columns);
+
+        // Select the subfolder (row 0) so ancestor, here, and inside columns are all visible.
+        QQuickItem *here = nullptr;
+        for (auto *item : columns->findChildren<QQuickItem *>()) {
+            if (item->inherits("QQuickListView") && item->property("model").value<QObject *>() == backend.folder()) {
+                here = item;
+                break;
+            }
+        }
+        QVERIFY(here);
+        QTest::keyClick(window, Qt::Key_Home);
+        QTRY_COMPARE(here->property("currentIndex").toInt(), 0);
+
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> findColumnByPath =
+            [&](QQuickItem *parent, const QString &path) -> QQuickItem * {
+            for (auto *item : parent->childItems()) {
+                if (item->inherits("QQuickListView") && item->isVisible()) {
+                    if (const auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>()))
+                        if (model->path() == path)
+                            return item;
+                }
+                if (auto *found = findColumnByPath(item, path))
+                    return found;
+            }
+            return nullptr;
+        };
+        QQuickItem *ancestor = nullptr;
+        QQuickItem *inside = nullptr;
+        QTRY_VERIFY((ancestor = findColumnByPath(columns, home.path())) != nullptr);
+        QTRY_VERIFY((inside = findColumnByPath(columns, subPath)) != nullptr);
+
+        // A drawn row inside a specific column.
+        const std::function<qreal(QQuickItem *)> rowIn = [&](QQuickItem *parent) -> qreal {
+            for (auto *item : parent->childItems()) {
+                if (item->metaObject()->indexOfProperty("picture") >= 0 && item->isVisible())
+                    return item->height();
+                if (const qreal found = rowIn(item))
+                    return found;
+            }
+            return 0.0;
+        };
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+        QTRY_COMPARE(rowIn(ancestor), 32.0);
+        QTRY_COMPARE(rowIn(here), 32.0);
+        QTRY_COMPARE(rowIn(inside), 32.0);
+
+        // Ctrl+= grows rows across all three columns (ancestor, here, inside).
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 40.0);
+        QTRY_COMPARE(rowIn(ancestor), 40.0);
+        QTRY_COMPARE(rowIn(here), 40.0);
+        QTRY_COMPARE(rowIn(inside), 40.0);
+
+        // Ctrl+0 resets to 1.0x, Ctrl+- shrinks to 0.75x (24 px).
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+        QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+        QTRY_COMPARE(root->property("zoom").toReal(), 0.75);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 24.0);
+        QTRY_COMPARE(rowIn(ancestor), 24.0);
+        QTRY_COMPARE(rowIn(here), 24.0);
+        QTRY_COMPARE(rowIn(inside), 24.0);
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+
+        // Ctrl+scroll DOWN and UP over a scrollable column (contentY > 0) steps zoom
+        // without scrolling the column's contentY.
+        here->setProperty("currentIndex", 8);
+        here->setProperty("contentY", 160.0);
+        QTRY_COMPARE(here->property("contentY").toReal(), 160.0);
+        const QPointF hereCenter = here->mapToScene(QPointF(here->width() / 2, here->height() / 2));
+
+        QWheelEvent ctrlDown(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, -120),
+                             Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &ctrlDown);
+        QTRY_COMPARE(root->property("zoom").toReal(), 0.75);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 24.0);
+        QTest::qWait(50);
+        QCOMPARE(here->property("contentY").toReal(), 160.0);
+
+        QWheelEvent ctrlUp(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, 240),
+                           Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &ctrlUp);
+        QTRY_COMPARE(root->property("zoom").toReal(), 1.25);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 40.0);
+        QTest::qWait(50);
+        QCOMPARE(here->property("contentY").toReal(), 160.0);
+
+        // Plain scroll (no Ctrl) still passes through to the column underneath.
+        QWheelEvent plainDown(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, -120),
+                              Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &plainDown);
+        QTRY_VERIFY(here->property("contentY").toReal() > 160.0);
+        QCOMPARE(root->property("zoom").toReal(), 1.25);
+
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+
+        // Zooming in keeps the selected row on screen, even from the end of a long column.
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_COMPARE(here->property("currentIndex").toInt(), 60);
+        const auto selectedRowShown = [&] {
+            auto *row = here->property("currentItem").value<QQuickItem *>();
+            if (!row)
+                return false;
+            const QRectF rect = row->mapRectToItem(here, QRectF(0, 0, row->width(), row->height()));
+            return rect.top() >= 0 && rect.bottom() <= here->height();
+        };
+        QTRY_VERIFY(selectedRowShown());
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 48.0);
+        QTRY_VERIFY(selectedRowShown());
+    }
+
+    // Narrow file chooser column clamping respects the zoomed row width at
+    // 2.0x textScale + 2.0x zoom so rows are never crushed narrower than a zoomed FileRow.
+    void narrowChooserColumnsRespectZoom()
+    {
+        QTemporaryDir home, cfgDir;
+        QDir(home.path()).mkpath("files/sub");
+        write(home.filePath("files/sub/leaf.txt"), "x");
+        const auto configEnv = envGuard("XDG_CONFIG_HOME", cfgDir.path());
+        QDir(cfgDir.path()).mkpath("omarchy");
+        write(cfgDir.filePath("omarchy/shell.toml"), "[font]\nbase-size = 24\n");
+
+        Backend backend(home.path());
+        backend.navigate(home.filePath("files"));
+        QTRY_COMPARE(backend.folder()->count(), 1);
+        Theme theme(home.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), 2.0);
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", true);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", home.path()}});
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 520; height: 500; visible: true
+                FolderColumns { id: columns; anchors.fill: parent }
+                readonly property var columnsItem: columns
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ChooserZoomClampTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *columns = root->property("columnsItem").value<QQuickItem *>();
+        QVERIFY(columns);
+
+        // At 2.0x textScale, preferred = 520 and half = floor((520 - 1) / 2) = 259.
+        // At 1.0x zoom: minReadable = 172 + 40 + 28 = 240 <= 259, so two columns fit (259 px each).
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 259);
+
+        // At 2.0x zoom: minReadable = 172 + 80 + 28 = 280 > 259, so clamping must NOT crush
+        // columns to 259 px; it falls back to fitting one readable column (520 px).
+        columns->setProperty("zoom", 2.0);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 520);
+        QVERIFY(columns->property("columnWidth").toInt() >= 280);
+
+        // Widening to 580 px (half = 289 >= 280) allows two readable zoomed columns again.
+        window->resize(580, 500);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 289);
+
+        // Narrower than one readable zoomed column (250 px < 280 px): hold the
+        // readable floor (280 px) instead of jumping to the 520 px preferred width.
+        window->resize(250, 500);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 280);
     }
 
     void listKeepsARenamedNestedItemSelected()

@@ -1389,6 +1389,97 @@ private slots:
         QCOMPARE(steps(), 1);
     }
 
+    void picturesShowWholeAtTheirOwnAspectRatio()
+    {
+        // A wide banner, a tall shot, and a square icon each show whole at
+        // their own aspect ratio in both grid tiles and list rows, with no
+        // cropped edges and no blurred backdrop behind them.
+        QTemporaryDir home;
+        struct Case { QString name; QSize size; };
+        const QList<Case> cases{{"banner.png", {400, 100}}, {"tall.png", {60, 240}}, {"icon.png", {48, 48}}};
+        for (const Case &c : cases) {
+            QImage image(c.size, QImage::Format_RGB32);
+            image.fill(Qt::green);
+            QVERIFY(image.save(home.filePath(c.name)));
+        }
+        Theme theme(home.filePath("theme"));
+        Backend backend(home.path());
+        FileOps fileOps;
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+
+        QQmlComponent tileComp(&engine);
+        tileComp.setData("import QtQuick\n"
+                         "FileTile {\n"
+                         "    width: 168; height: 192\n"
+                         "    function all(item) { return Array.from(item.children).reduce((found, child) => found.concat(all(child)), [item]) }\n"
+                         "    function picture() { return all(this).find(item => item.asynchronous === true) }\n"
+                         "    function status() { return picture().status }\n"
+                         "    function layout() {\n"
+                         "        const p = picture(), box = p.parent\n"
+                         "        const backdrop = all(this).find(item => item.objectName === 'pictureBackdrop')\n"
+                         "        return [!backdrop, p.width, p.height, box.width, box.height,\n"
+                         "                p.x >= -0.01 && p.y >= -0.01 && p.x + p.width <= box.width + 0.01 && p.y + p.height <= box.height + 0.01]\n"
+                         "    }\n"
+                         "}\n",
+                         QUrl::fromLocalFile(sourceFolder() + "/TilePictureWholeTest.qml"));
+        for (const Case &c : cases) {
+            const QString path = home.filePath(c.name);
+            std::unique_ptr<QObject> tile(tileComp.createWithInitialProperties(
+                {{"index", 0}, {"name", c.name}, {"path", path}, {"isDir", false}, {"kind", "image"},
+                 {"mime", "image/png"}, {"extension", "PNG"}, {"itemCount", -1}, {"icon", QString()},
+                 {"size", 1}, {"modified", QFileInfo(path).lastModified()}, {"selected", false}}));
+            QVERIFY2(tile, qPrintable(tileComp.errorString()));
+            const auto said = [&](const char *function) {
+                QVariant result;
+                QMetaObject::invokeMethod(tile.get(), function, Q_RETURN_ARG(QVariant, result));
+                return result;
+            };
+            QTRY_COMPARE_WITH_TIMEOUT(said("status").toInt(), 1, 5000);
+            const QVariantList layout = said("layout").toList();
+            QVERIFY2(layout.at(0).toBool(), "No blur backdrop should exist");
+            const qreal pw = layout.at(1).toReal();
+            const qreal ph = layout.at(2).toReal();
+            const qreal expectedRatio = qreal(c.size.width()) / qreal(c.size.height());
+            QVERIFY2(qAbs((pw / ph) - expectedRatio) < 0.02, qPrintable(c.name));
+            QVERIFY2(layout.at(5).toBool(), qPrintable(c.name));
+        }
+
+        QQmlComponent rowComp(&engine);
+        rowComp.setData("import QtQuick\n"
+                        "FileRow {\n"
+                        "    width: 300\n"
+                        "    function all(item) { return Array.from(item.children).reduce((found, child) => found.concat(all(child)), [item]) }\n"
+                        "    function picture() { return all(this).find(item => item.asynchronous === true) }\n"
+                        "    function status() { return picture().status }\n"
+                        "    function size() { const p = picture(); return [p.width, p.height, p.parent.width, p.parent.height] }\n"
+                        "}\n",
+                        QUrl::fromLocalFile(sourceFolder() + "/RowPictureWholeTest.qml"));
+        const QString bannerPath = home.filePath("banner.png");
+        std::unique_ptr<QObject> row(rowComp.createWithInitialProperties(
+            {{"index", 0}, {"name", "banner.png"}, {"path", bannerPath}, {"isDir", false}, {"kind", "image"},
+             {"mime", "image/png"}, {"extension", "PNG"}, {"itemCount", -1}, {"icon", QString()},
+             {"size", 1}, {"modified", QFileInfo(bannerPath).lastModified()}, {"selected", false},
+             {"depth", 0}, {"expanded", false}}));
+        QVERIFY2(row, qPrintable(rowComp.errorString()));
+        const auto rowSaid = [&](const char *function) {
+            QVariant result;
+            QMetaObject::invokeMethod(row.get(), function, Q_RETURN_ARG(QVariant, result));
+            return result;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(rowSaid("status").toInt(), 1, 5000);
+        const QVariantList rowSize = rowSaid("size").toList();
+        const qreal rw = rowSize.at(0).toReal(), rh = rowSize.at(1).toReal();
+        QVERIFY(qAbs((rw / rh) - 4.0) < 0.02);
+        QCOMPARE(rw, rowSize.at(2).toReal());
+        QVERIFY(rh < rowSize.at(3).toReal());
+    }
+
     void tileMakesItsPlayMarkOnlyForAVideoWithAFrame()
     {
         // The play mark is made for a video whose frame is shown, and no other tile carries its items.

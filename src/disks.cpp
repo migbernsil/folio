@@ -155,8 +155,11 @@ public:
     }
 
     QString eject(const Disk &disk) override {
-        // Powered off, a stick or card reader is safe to pull out; a drive
-        // that can't be only ejects its medium.
+        // Optical drives eject their medium (opening the tray even on a USB
+        // drive); other removable drives power off when they can so they're
+        // safe to pull out, or fall back to ejecting their medium.
+        if (disk.optical && disk.ejectable)
+            return failure(call(disk.drive, prefix + "Drive", "Eject", {QVariantMap()}));
         if (disk.canPowerOff)
             return failure(call(disk.drive, prefix + "Drive", "PowerOff", {QVariantMap()}));
         if (disk.ejectable)
@@ -282,6 +285,7 @@ QList<Disk> Disks::parse(const Objects &objects) {
         disk.size = block.value("Size").toLongLong();
         disk.readOnly = block.value("ReadOnly").toBool();
         disk.hintSystem = block.value("HintSystem").toBool();
+        disk.hintIgnore = block.value("HintIgnore").toBool();
         disk.vendor = about.value("Vendor").toString().trimmed();
         disk.model = about.value("Model").toString().trimmed();
         disk.bus = about.value("ConnectionBus").toString();
@@ -306,7 +310,8 @@ QList<Disk> Disks::parse(const Objects &objects) {
             disk->partitions << it.key();
         // What's unlocked comes and goes with its key (burning locks it),
         // so it's no part of which disk this is.
-        if (const QString backing = block.value("CryptoBackingDevice").toString(); !backing.isEmpty() && backing != "/")
+        const QString backing = block.value("CryptoBackingDevice").toString();
+        if (!backing.isEmpty() && backing != "/")
             disk->unlocked << backing;
         else
             disk->identity += '\n' + block.value("IdUUID").toString();
@@ -318,6 +323,15 @@ QList<Disk> Disks::parse(const Objects &objects) {
             disk->label = block.value("IdLabel").toString();
         const QStringList mounts = it.value().value("Filesystem").value("MountPoints").toStringList();
         if (!mounts.isEmpty()) {
+            bool ignored = block.value("HintIgnore").toBool();
+            QString ancestor = backing;
+            for (int depth = 0; !ignored && !ancestor.isEmpty() && ancestor != "/" && depth < 8; ++depth) {
+                ignored = property(ancestor, "Block", "HintIgnore").toBool();
+                ancestor = property(ancestor, "Block", "CryptoBackingDevice").toString();
+            }
+            disk->volumes << Disk::Volume{it.key(), block.value("Device").toString(), block.value("IdType").toString(),
+                                          block.value("IdLabel").toString(), block.value("IdUUID").toString(), mounts,
+                                          ignored};
             disk->mounts << mounts;
             disk->filesystems << it.key();
         }

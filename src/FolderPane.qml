@@ -378,7 +378,9 @@ FocusScope {
         function onActivateRequested() { if (pane.host) { pane.host.raise(); pane.host.requestActivate() } }
         // Work done (a folder of home's trashed, say) shows in the sidebar
         // at once, not at its next look in 15 seconds.
-        function onJobFinished() { places.refresh() }
+        // And the folders shown are counted again: what was put in one
+        // isn't a change to this folder, which lists it.
+        function onJobFinished() { places.refresh(); backend.folder.recount() }
         // A drive about to be formatted or burned is left first, by every
         // pane, and the sidebar shows it as it is afterwards.
         function onReleasing(root) { places.leave(root) }
@@ -635,8 +637,7 @@ FocusScope {
             onLoaded: {
                 if (pane.viewMode === "columns")
                     item.detailsPane = pane
-                else
-                    item.zoom = Qt.binding(() => pane.zoom)
+                item.zoom = Qt.binding(() => pane.zoom)
                 if (pane.cursorLetGo)
                     item.letGo()
                 else
@@ -676,25 +677,27 @@ FocusScope {
                 color: theme.secondaryForeground
             }
 
-            // Ctrl+scroll over the grid or the list steps its size, as Ctrl+=
-            // and Ctrl+- do. It's the view's own, so it's asked before the
-            // view scrolls. The Loader holds it until the view is there: a
-            // handler without a parent is the garbage collector's to delete.
-            WheelHandler {
-                parent: view.item || view
-                enabled: pane.viewMode !== "columns" && !pane.modalOpen
-                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                acceptedModifiers: Qt.ControlModifier
-                // A touchpad sends many small deltas: a step per notch's worth
-                // (120), and nothing for an event that doesn't move up or down.
-                property real pending: 0
-                onWheel: (event) => {
-                    // Every whole notch is a step; the rest waits for the next event.
-                    pending += event.angleDelta.y
-                    while (Math.abs(pending) >= 120) {
-                        const step = pending > 0 ? 1 : -1
-                        pane.zoomBy(step)
-                        pending -= step * 120
+            // Ctrl+scroll over any view steps its size, as Ctrl+= and Ctrl+- do.
+            // Sitting above the loaded view lets it take Ctrl+wheel before
+            // nested scrollable columns do, while plain scrolling passes through.
+            Item {
+                anchors.fill: parent
+                z: 1
+                WheelHandler {
+                    enabled: !pane.modalOpen
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    acceptedModifiers: Qt.ControlModifier
+                    // A touchpad sends many small deltas: a step per notch's worth
+                    // (120), and nothing for an event that doesn't move up or down.
+                    property real pending: 0
+                    onWheel: (event) => {
+                        // Every whole notch is a step; the rest waits for the next event.
+                        pending += event.angleDelta.y
+                        while (Math.abs(pending) >= 120) {
+                            const step = pending > 0 ? 1 : -1
+                            pane.zoomBy(step)
+                            pending -= step * 120
+                        }
                     }
                 }
             }

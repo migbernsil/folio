@@ -925,7 +925,7 @@ private slots:
 
     void placesListOnlyPhysicalDrives()
     {
-        const QList<Places::Mount> mounts{
+        QList<Places::Mount> mounts{
             {"/", "/dev/mapper/root", "btrfs", ""},
             {"/home", "/dev/mapper/root", "btrfs", ""},
             {"/.snapshots", "/dev/mapper/root", "btrfs", ""},
@@ -937,33 +937,324 @@ private slots:
             {"/mnt/archive", "/dev/sda1", "ext4", ""},
             {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
             {"/run/media/me/Photos/again", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Backup", "/dev/sdb2", "ext4", "Backup"},
             {"/run/user/1000/gvfs", "gvfsd-fuse", "fuse.gvfsd-fuse", ""},
         };
-        const auto drives = Places::physicalDrives(mounts, "/dev/mapper/root");
-        QCOMPARE(drives.size(), 2);
+        mounts[9].identity = mounts[10].identity = mounts[11].identity = "whole-usb-drive";
+        const auto drives = Places::physicalDrives(mounts);
+        QCOMPARE(drives.size(), 3);
         QCOMPARE(drives.at(0).toMap().value("name").toString(), QString("archive"));
         QCOMPARE(drives.at(1).toMap().value("name").toString(), QString("Photos"));
         QCOMPARE(drives.at(1).toMap().value("path").toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(drives.at(2).toMap().value("name").toString(), QString("Backup"));
+        QCOMPARE(drives.at(1).toMap().value("identity").toString(), QString("whole-usb-drive"));
+        QCOMPARE(drives.at(2).toMap().value("identity").toString(), QString("whole-usb-drive"));
     }
 
     void drivesSayHowTheyreLetGoOf()
     {
         // A stick or card is ejected, so it's safe to pull out; a disk that
-        // can only be unmounted is unmounted; one GIO can't let go of (only
-        // fstab knows it) has no button at all.
+        // can only be unmounted is unmounted; one UDisks can't release has
+        // no button at all.
         Places::Mount stick{"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"};
         stick.canEject = stick.canUnmount = true;
         stick.free = 120'000'000'000;
         Places::Mount disk{"/run/media/me/Backup", "/dev/sdc1", "ext4", "Backup"};
         disk.canUnmount = true;
         const Places::Mount fixed{"/mnt/archive", "/dev/sda1", "ext4", ""};
-        const auto drives = Places::physicalDrives({stick, disk, fixed}, "/dev/nvme0n1p2");
+        const auto drives = Places::physicalDrives({stick, disk, fixed});
         QCOMPARE(drives.size(), 3);
         QCOMPARE(drives.at(0).toMap().value("release").toString(), QString("eject"));
         QCOMPARE(drives.at(1).toMap().value("release").toString(), QString("unmount"));
         QCOMPARE(drives.at(2).toMap().value("release").toString(), QString());
         QCOMPARE(drives.at(0).toMap().value("free").toLongLong(), 120'000'000'000);
         QCOMPARE(drives.at(2).toMap().value("free").toLongLong(), -1);
+    }
+
+    void driveRowsKeepUDisksIdentityAndMounts()
+    {
+        Places::Mount stick{"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"};
+        stick.canEject = true;
+        stick.identity = "stable-drive-id";
+        stick.mounts = {"/run/media/me/Photos", "/run/media/me/Backup"};
+
+        const auto drives = Places::physicalDrives({stick});
+        QCOMPARE(drives.size(), 1);
+        const QVariantMap drive = drives.first().toMap();
+        QCOMPARE(drive.value("identity").toString(), QString("stable-drive-id"));
+        QCOMPARE(drive.value("mounts").toStringList(), stick.mounts);
+    }
+
+    void placesFilterUDisksVolumesAndNamePartitions()
+    {
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+        const QString drv = "/org/freedesktop/UDisks2/drives/";
+        Disks::Objects objects;
+
+        // 1. System NVMe disk: must never appear.
+        objects[at + "nvme0n1"] = {{"Block", {{"Device", "/dev/nvme0n1"}, {"Drive", drv + "sys"}, {"Size", 500'000'000'000LL}, {"HintSystem", true}}}};
+        objects[at + "nvme0n1p1"] = {{"Block", {{"Device", "/dev/nvme0n1p1"}, {"Drive", drv + "sys"}, {"Size", 499'000'000'000LL}, {"IdUsage", "filesystem"}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList{"/"}}}}};
+        objects[drv + "sys"] = {{"Drive", {{"Model", "System NVMe"}}}};
+
+        // 2. Whole disk with HintIgnore: excluded from sidebar.
+        objects[at + "sdd"] = {{"Block", {{"Device", "/dev/sdd"}, {"Drive", drv + "ignored"}, {"Size", 16'000'000'000LL}, {"HintIgnore", true}}}};
+        objects[at + "sdd1"] = {{"Block", {{"Device", "/dev/sdd1"}, {"Drive", drv + "ignored"}, {"Size", 15'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Hidden"}}},
+                                {"Partition", {{"Table", at + "sdd"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/hidden"}}}}};
+        objects[drv + "ignored"] = {{"Drive", {{"Model", "Hidden Disk"}}}};
+
+        // 3. Internal data disk (HintSystem=true, non-system mounts): two unlabeled data
+        //    partitions keep their mount folder names, and a HintIgnore recovery partition is skipped.
+        objects[at + "sda"] = {{"Block", {{"Device", "/dev/sda"}, {"Drive", drv + "data"}, {"Size", 2'000'000'000'000LL}, {"HintSystem", true}}}};
+        objects[at + "sda1"] = {{"Block", {{"Device", "/dev/sda1"}, {"Drive", drv + "data"}, {"Size", 1'000'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "uuid-1"}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/archive"}}}}};
+        objects[at + "sda2"] = {{"Block", {{"Device", "/dev/sda2"}, {"Drive", drv + "data"}, {"Size", 900'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "uuid-2"}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/games"}}}}};
+        objects[at + "sda3"] = {{"Block", {{"Device", "/dev/sda3"}, {"Drive", drv + "data"}, {"Size", 500'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "RECOVERY"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/recovery"}}}}};
+        objects[drv + "data"] = {{"Drive", {{"Id", "SAMSUNG-870-EVO"}, {"Model", "Samsung 870 EVO"}}}};
+
+        // 4. Removable USB stick: one labeled partition (mounted twice), one unlabeled UUID-mounted partition.
+        objects[at + "sdb"] = {{"Block", {{"Device", "/dev/sdb"}, {"Drive", drv + "usb"}, {"Size", 64'000'000'000LL}}}};
+        objects[at + "sdb1"] = {{"Block", {{"Device", "/dev/sdb1"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Photos"}, {"IdType", "exfat"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/Photos/again", "/run/media/me/Photos"}}}}};
+        objects[at + "sdb2"] = {{"Block", {{"Device", "/dev/sdb2"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "7c4f9b2a-1234"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/7c4f9b2a-1234"}}}}};
+        objects[drv + "usb"] = {{"Drive", {{"Id", "SanDisk-Ultra-1"}, {"Vendor", "SanDisk"}, {"Model", "Ultra"}, {"Removable", true}, {"CanPowerOff", true}, {"ConnectionBus", "usb"}}}};
+
+        // 5. LUKS USB stick: visible unlocked volume + ignored LUKS backing partition.
+        objects[at + "sdc"] = {{"Block", {{"Device", "/dev/sdc"}, {"Drive", drv + "luks"}, {"Size", 64'000'000'000LL}}}};
+        objects[at + "sdc1"] = {{"Block", {{"Device", "/dev/sdc1"}, {"Drive", drv + "luks"}, {"Size", 32'000'000'000LL}, {"IdUsage", "crypto"}, {"IdUUID", "luks-1"}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d2"] = {{"Block", {{"Device", "/dev/dm-2"}, {"Drive", "/"}, {"Size", 31'900'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Vault"}, {"CryptoBackingDevice", at + "sdc1"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/Vault"}}}}};
+        objects[at + "sdc2"] = {{"Block", {{"Device", "/dev/sdc2"}, {"Drive", drv + "luks"}, {"Size", 1'000'000'000LL}, {"IdUsage", "crypto"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d3"] = {{"Block", {{"Device", "/dev/dm-3"}, {"Drive", "/"}, {"Size", 900'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "SecretIgnored"}, {"CryptoBackingDevice", at + "sdc2"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/SecretIgnored"}}}}};
+        objects[drv + "luks"] = {{"Drive", {{"Id", "Kingston-1"}, {"Model", "Kingston"}, {"Removable", true}, {"CanPowerOff", true}, {"ConnectionBus", "usb"}}}};
+
+        // 6. Optical DVD drive (ejectable, cannot power off).
+        objects[at + "sr0"] = {{"Block", {{"Device", "/dev/sr0"}, {"Drive", drv + "dvd"}, {"Size", 4'700'000'000LL}, {"ReadOnly", true}, {"IdUsage", "filesystem"}, {"IdLabel", "MY_DVD"}}},
+                               {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/MY_DVD"}}}}};
+        objects[drv + "dvd"] = {{"Drive", {{"Id", "DVD-1"}, {"Model", "DVD-RW"}, {"Optical", true}, {"Removable", true}, {"Ejectable", true}, {"CanPowerOff", false}}}};
+
+        const QList<Disk> disks = Disks::parse(objects);
+        const QList<Places::Mount> mounted{
+            {"/", "/dev/nvme0n1p1", "ext4", ""},
+            {"/mnt/hidden", "/dev/sdd1", "ext4", "Hidden"},
+            {"/mnt/archive", "/dev/sda1", "ext4", ""},
+            {"/mnt/games", "/dev/sda2", "ext4", ""},
+            {"/mnt/recovery", "/dev/sda3", "vfat", "RECOVERY"},
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Photos/again", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/7c4f9b2a-1234", "/dev/sdb2", "ext4", ""},
+            {"/run/media/me/Vault", "/dev/dm-2", "ext4", "Vault"},
+            {"/run/media/me/SecretIgnored", "/dev/dm-3", "ext4", "SecretIgnored"},
+            {"/run/media/me/MY_DVD", "/dev/sr0", "iso9660", "MY_DVD"},
+            // Unmatched LVM logical volume (no UDisks Drive) stays navigable;
+            // another mount of the root device is excluded.
+            {"/mnt/lvm-data", "/dev/mapper/vgdata-archive", "ext4", ""},
+            {"/mnt/root-subvol", "/dev/mapper/vgsys-root", "btrfs", ""},
+        };
+
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks(disks, mounted, "/dev/mapper/vgsys-root"));
+        QCOMPARE(rows.size(), 7);
+
+        // Internal data disk: separate mount-folder names, unmount only their own mount.
+        QCOMPARE(rows.at(0).toMap().value("name").toString(), QString("archive"));
+        QCOMPARE(rows.at(0).toMap().value("release").toString(), QString("unmount"));
+        QCOMPARE(rows.at(0).toMap().value("mounts").toStringList(), QStringList{"/mnt/archive"});
+        QCOMPARE(rows.at(1).toMap().value("name").toString(), QString("games"));
+        QCOMPARE(rows.at(1).toMap().value("release").toString(), QString("unmount"));
+        QCOMPARE(rows.at(1).toMap().value("mounts").toStringList(), QStringList{"/mnt/games"});
+
+        // USB stick: labeled partition collapses bind mount; unlabeled UUID partition gets drive name;
+        // both carry the whole disk's mounts for eject.
+        QCOMPARE(rows.at(2).toMap().value("name").toString(), QString("Photos"));
+        QCOMPARE(rows.at(2).toMap().value("path").toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(rows.at(2).toMap().value("release").toString(), QString("eject"));
+        QCOMPARE(rows.at(3).toMap().value("name").toString(), QString("SanDisk Ultra"));
+        QCOMPARE(rows.at(3).toMap().value("path").toString(), QString("/run/media/me/7c4f9b2a-1234"));
+        QCOMPARE(rows.at(3).toMap().value("identity").toString(), rows.at(2).toMap().value("identity").toString());
+        QVERIFY(rows.at(2).toMap().value("mounts").toStringList().contains("/run/media/me/7c4f9b2a-1234"));
+
+        // Unlocked LUKS volume (ignored backing partition filtered out).
+        QCOMPARE(rows.at(4).toMap().value("name").toString(), QString("Vault"));
+        QCOMPARE(rows.at(4).toMap().value("release").toString(), QString("eject"));
+
+        // Optical DVD.
+        QCOMPARE(rows.at(5).toMap().value("name").toString(), QString("MY_DVD"));
+        QCOMPARE(rows.at(5).toMap().value("release").toString(), QString("eject"));
+
+        // Unmatched LVM data volume stays visible without a release action.
+        QCOMPARE(rows.at(6).toMap().value("name").toString(), QString("lvm-data"));
+        QCOMPARE(rows.at(6).toMap().value("release").toString(), QString());
+
+        // Overmounted path: only the topmost block device gets the sidebar row and identity.
+        Disk under = sanDisk();
+        under.identity = "under-disk";
+        under.mounts = {"/mnt/shared"};
+        under.volumes = {{at + "sdb1", "/dev/sdb1", "exfat", "Under", "u1", {"/mnt/shared"}, false}};
+        Disk over = otherStick();
+        over.block = at + "sdc";
+        over.device = "/dev/sdc";
+        over.identity = "over-disk";
+        over.mounts = {"/mnt/shared"};
+        over.volumes = {{at + "sdc1", "/dev/sdc1", "ext4", "Over", "u2", {"/mnt/shared"}, false}};
+        const QVariantList stacked = Places::physicalDrives(Places::mountsForDisks(
+            {under, over}, {{"/mnt/shared", "/dev/sdb1", "exfat", "Under"}, {"/mnt/shared", "/dev/sdc1", "ext4", "Over"}}));
+        QCOMPARE(stacked.size(), 1);
+        QCOMPARE(stacked.first().toMap().value("name").toString(), QString("Over"));
+        QCOMPARE(stacked.first().toMap().value("identity").toString(), QString("over-disk"));
+    }
+
+    void placesEjectAndUnmountThroughUDisks()
+    {
+        QTemporaryDir home;
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+
+        // Multi-partition ejectable USB stick with an unlocked LUKS partition.
+        Disk stick = sanDisk();
+        stick.mounts = {"/run/media/me/Photos", "/run/media/me/Vault"};
+        stick.filesystems = {at + "sdb1", at + "dm_2d1"};
+        stick.unlocked = {at + "sdb2"};
+        stick.volumes = {
+            {at + "sdb1", "/dev/sdb1", "exfat", "Photos", "u1", {"/run/media/me/Photos"}, false},
+            {at + "dm_2d1", "/dev/dm-1", "ext4", "Vault", "u2", {"/run/media/me/Vault"}, false},
+        };
+
+        // Multi-partition non-ejectable internal disk.
+        Disk internal;
+        internal.block = at + "sda";
+        internal.drive = "/org/freedesktop/UDisks2/drives/Samsung";
+        internal.device = "/dev/sda";
+        internal.identity = at + "sda Samsung-1";
+        internal.hintSystem = true;
+        internal.mounts = {"/mnt/archive", "/mnt/games"};
+        internal.filesystems = {at + "sda1", at + "sda2"};
+        internal.volumes = {
+            {at + "sda1", "/dev/sda1", "ext4", "", "a1", {"/mnt/archive"}, false},
+            {at + "sda2", "/dev/sda2", "ext4", "", "a2", {"/mnt/games"}, false},
+        };
+
+        auto fake = fakeDisks({stick, internal});
+        Places places(home.path());
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+
+        const QList<Places::Mount> mounted{
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Vault", "/dev/dm-1", "ext4", "Vault"},
+            {"/mnt/archive", "/dev/sda1", "ext4", ""},
+            {"/mnt/games", "/dev/sda2", "ext4", ""},
+        };
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks({stick, internal}, mounted));
+        places.m_devices = rows;
+
+        // 1. Stale identity from a menu before a swap does nothing.
+        places.eject("/run/media/me/Photos", "stale-identity");
+        QVERIFY(fake->calls.isEmpty());
+
+        // 2. Ejecting one partition of the USB stick leaves all its mounts, blocks
+        //    duplicate ejects from its sibling row, unmounts all filesystems, locks
+        //    LUKS, and ejects the drive.
+        std::atomic<bool> inUnmount = false, proceed = false;
+        fake->during = [&](const QString &method) {
+            if (method == "unmount" && !inUnmount.exchange(true)) {
+                while (!proceed)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        QSignalSpy releasing(&places, &Places::releasing), failed(&places, &Places::failed);
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_VERIFY(inUnmount);
+        // Sibling row click while eject is in flight must be ignored.
+        places.eject("/run/media/me/Vault", stick.identity);
+        proceed = true;
+        QTRY_VERIFY(places.m_releasingIdentities.isEmpty());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(releasing.count(), 2);
+        QCOMPARE(releasing.at(0).at(0).toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(releasing.at(1).at(0).toString(), QString("/run/media/me/Vault"));
+        QCOMPARE(fake->calls, (QStringList{"unmount " + at + "sdb1", "unmount " + at + "dm_2d1",
+                                           "lock " + at + "sdb2", "eject " + at + "sdb"}));
+
+        // 3. Unmounting one partition on a fixed disk leaves and unmounts ONLY that partition.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        releasing.clear();
+        places.eject("/mnt/archive", internal.identity);
+        QTRY_VERIFY(places.m_releasingRoots.isEmpty());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(releasing.count(), 1);
+        QCOMPARE(releasing.at(0).at(0).toString(), QString("/mnt/archive"));
+        QCOMPARE(fake->calls, QStringList{"unmount " + at + "sda1"});
+
+        // 4. Busy unmount reports the partition name with an Unmount error message.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->refuse["unmount"] = "Something is still using it.";
+        places.eject("/mnt/archive", internal.identity);
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(failed.at(0).at(0).toString(), QString("Couldn't unmount archive: Something is still using it."));
+
+        // 5. Swapping the stick during the first unmount aborts before touching
+        //    later partitions, lock(), or eject().
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->refuse.clear();
+        fake->during = [&](const QString &method) {
+            if (method == "unmount")
+                fake->disks = {otherStick(), internal};
+        };
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_COMPARE(failed.count(), 2);
+        QCOMPARE(failed.at(1).at(0).toString(), QString("Couldn't eject Photos: The drive was changed or removed."));
+        QCOMPARE(fake->calls, QStringList{"unmount " + at + "sdb1"});
+
+        // 6. A disk that acquired a system mount since refresh is never released.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        Disk nowSystem = stick;
+        nowSystem.mounts << "/srv";
+        fake->disks = {nowSystem, internal};
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_COMPARE(failed.count(), 3);
+        QCOMPARE(failed.at(2).at(0).toString(), QString("Couldn't eject Photos: The drive was changed or removed."));
+        QVERIFY(fake->calls.isEmpty());
+
+        // 7. Nested mounts on the same ejectable drive unmount children before parents.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        Disk nested = sanDisk();
+        nested.mounts = {"/mnt/usb", "/mnt/usb/backup"};
+        nested.filesystems = {at + "sdb1", at + "sdb2"};
+        nested.volumes = {
+            {at + "sdb1", "/dev/sdb1", "exfat", "USB", "u1", {"/mnt/usb"}, false},
+            {at + "sdb2", "/dev/sdb2", "ext4", "Backup", "u2", {"/mnt/usb/backup"}, false},
+        };
+        fake->disks = {nested};
+        fake->calls.clear();
+        places.m_devices = Places::physicalDrives(Places::mountsForDisks(
+            {nested}, {{"/mnt/usb", "/dev/sdb1", "exfat", "USB"}, {"/mnt/usb/backup", "/dev/sdb2", "ext4", "Backup"}}));
+        places.eject("/mnt/usb", nested.identity);
+        QTRY_VERIFY(places.m_releasingIdentities.isEmpty());
+        QCOMPARE(failed.count(), 3);
+        QCOMPARE(fake->calls, (QStringList{"unmount " + at + "sdb2", "unmount " + at + "sdb1", "eject " + at + "sdb"}));
     }
 
     void disksParseWholeDisksFromUdisks()

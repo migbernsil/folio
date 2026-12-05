@@ -954,6 +954,205 @@ private slots:
         QTRY_VERIFY(ops.busy().isEmpty());
     }
 
+    // A folder shown is counted again when asked, as it is once file
+    // work finishes: what's put in it isn't a change to the folder that
+    // lists it, so nothing else says its count is out of date.
+    void foldersShownAreCountedAgain()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("one"));
+        QVERIFY(QDir(dir.path()).mkdir("two"));
+        FolderModel model;
+        model.setPath(dir.path());
+        QTRY_COMPARE(model.rowCount(), 2);
+        const auto count = [&](const QString &name) { return model.get(model.indexOf(name)).value("itemCount").toInt(); };
+        QTRY_COMPARE(count("one"), 0);
+        QTRY_COMPARE(count("two"), 0);
+
+        QFile file(dir.filePath("one/a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+        model.recount();
+        QTRY_COMPARE(count("one"), 1);
+        QCOMPARE(count("two"), 0);
+
+        // Asked for while a count is still under way, the newer recount
+        // overtakes it rather than racing it: the count that ends up shown is
+        // the one taken last, not an older one handed in late.
+        QFile second(dir.filePath("two/b.txt"));
+        QVERIFY(second.open(QIODevice::WriteOnly));
+        second.close();
+        model.recount();
+        QFile third(dir.filePath("two/c.txt"));
+        QVERIFY(third.open(QIODevice::WriteOnly));
+        third.close();
+        model.recount();
+        QTRY_COMPARE(count("two"), 2);
+        QTest::qWait(100);
+        QCOMPARE(count("two"), 2);
+        QCOMPARE(count("one"), 1);
+    }
+
+    // Recounting while another folder is loading must not count the old
+    // folder's entries or cache them under the new folder's key, and
+    // navigating away must cancel any recount still in flight.
+    void recountWhileLoadingDoesNotCorruptCacheOrLeakStaleCounts()
+    {
+        QTemporaryDir dirA, dirB, dirC, dirD;
+        QVERIFY(QDir(dirA.path()).mkdir("fromA"));
+        QVERIFY(QDir(dirB.path()).mkdir("fromB"));
+        write(dirB.filePath("fromB/b.txt"), "b");
+        QVERIFY(QDir(dirC.path()).mkdir("fromC"));
+        write(dirC.filePath("fromC/c1.txt"), "1");
+        write(dirC.filePath("fromC/c2.txt"), "2");
+
+        FolderModel model;
+        const auto count = [&](const QString &name) { return model.get(model.indexOf(name)).value("itemCount").toInt(); };
+        model.setPath(dirA.path());
+        QTRY_VERIFY(!model.loading() && model.rowCount() == 1);
+        QTRY_COMPARE(count("fromA"), 0);
+
+        // Mutate dirA/fromA so a stray recount would visibly change its count.
+        write(dirA.filePath("fromA/extra.txt"), "extra");
+
+        // Hold the listing pool so dirB stays loading while folder counts on
+        // the global pool could run freely.
+        QThreadPool *listings = &FolderModel::listingPool();
+        listings->waitForDone();
+        std::atomic<bool> holdListings = true;
+        std::atomic<int> listingsHeld = 0;
+        const int listingThreads = listings->maxThreadCount();
+        for (int i = 0; i < listingThreads; ++i) {
+            listings->start([&] {
+                ++listingsHeld;
+                while (holdListings)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        const auto releaseListings = qScopeGuard([&] {
+            holdListings = false;
+            listings->waitForDone();
+        });
+        QTRY_COMPARE(listingsHeld.load(), listingThreads);
+
+        QSignalSpy dataChanged(&model, &QAbstractItemModel::dataChanged);
+        model.setPath(dirB.path());
+        QVERIFY(model.loading());
+        model.recount();
+        QThreadPool::globalInstance()->waitForDone();
+        QCoreApplication::processEvents();
+        QCOMPARE(dataChanged.count(), 0);
+        if (const int row = model.indexOf("fromA"); row >= 0)
+            QCOMPARE(model.get(row).value("itemCount").toInt(), 0);
+
+        // dirB must not have been cached with dirA's entries.
+        {
+            FolderModel probe;
+            probe.setPath(dirB.path());
+            QCOMPARE(probe.rowCount(), 0);
+            probe.setPath(QString());
+        }
+
+        holdListings = false;
+        listings->waitForDone();
+        QTRY_VERIFY(!model.loading() && model.indexOf("fromB") == 0);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromA"), -1);
+        QTRY_COMPARE(count("fromB"), 1);
+
+        // Hold the global pool so a recount on dirB stays queued while we
+        // navigate to dirC; navigating away must cancel the stale recount.
+        QThreadPool *global = QThreadPool::globalInstance();
+        global->waitForDone();
+        std::atomic<bool> holdCounts = true;
+        std::atomic<int> countsHeld = 0;
+        const int globalThreads = global->maxThreadCount();
+        for (int i = 0; i < globalThreads; ++i) {
+            global->start([&] {
+                ++countsHeld;
+                while (holdCounts)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        const auto releaseCounts = qScopeGuard([&] {
+            holdCounts = false;
+            global->waitForDone();
+        });
+        QTRY_COMPARE(countsHeld.load(), globalThreads);
+
+        write(dirB.filePath("fromB/b2.txt"), "b2");
+        model.recount();
+        model.setPath(dirC.path());
+        QTRY_VERIFY(!model.loading() && model.indexOf("fromC") == 0);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromB"), -1);
+
+        holdCounts = false;
+        global->waitForDone();
+        QTRY_COMPARE(count("fromC"), 2);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromB"), -1);
+
+        // Recounting during a same-folder reload (whose listing is unchanged)
+        // defers the recount until the listing lands instead of dropping it.
+        write(dirC.filePath("fromC/c3.txt"), "3");
+        listings->waitForDone();
+        holdListings = true;
+        listingsHeld = 0;
+        for (int i = 0; i < listingThreads; ++i) {
+            listings->start([&] {
+                ++listingsHeld;
+                while (holdListings)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        QTRY_COMPARE(listingsHeld.load(), listingThreads);
+
+        model.reload();
+        QVERIFY(model.loading());
+        model.recount();
+        global->waitForDone();
+        QCoreApplication::processEvents();
+        QCOMPARE(count("fromC"), 2);
+
+        holdListings = false;
+        listings->waitForDone();
+        QTRY_VERIFY(!model.loading());
+        QTRY_COMPARE(count("fromC"), 3);
+
+        // Expanding a folder with uncounted subfolders while a full recount is
+        // in flight carries the full recount forward instead of losing it.
+        QVERIFY(QDir(dirD.path()).mkpath("alpha/inner"));
+        write(dirD.filePath("alpha/inner/a.txt"), "a");
+        QVERIFY(QDir(dirD.path()).mkdir("beta"));
+        model.setPath(dirD.path());
+        QTRY_VERIFY(!model.loading() && model.rowCount() == 2);
+        QTRY_COMPARE(count("alpha"), 1);
+        QTRY_COMPARE(count("beta"), 0);
+
+        write(dirD.filePath("beta/b.txt"), "b");
+        global->waitForDone();
+        holdCounts = true;
+        countsHeld = 0;
+        for (int i = 0; i < globalThreads; ++i) {
+            global->start([&] {
+                ++countsHeld;
+                while (holdCounts)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        QTRY_COMPARE(countsHeld.load(), globalThreads);
+
+        model.recount();
+        model.setExpanded(model.indexOf("alpha"), true);
+        QTRY_COMPARE(model.rowCount(), 3);
+
+        holdCounts = false;
+        global->waitForDone();
+        QTRY_COMPARE(count("beta"), 1);
+        QTRY_COMPARE(model.get(model.indexOfPath(dirD.filePath("alpha/inner"))).value("itemCount").toInt(), 1);
+    }
+
     void fileOpsDeleteForeverOutsideTheTrash()
     {
         // Shift+Delete deletes for good anywhere: the folder and what's in

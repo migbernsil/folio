@@ -225,9 +225,8 @@ private slots:
     }
 
     // `omarchy display text size` writes `[font] base-size` to
-    // ~/.config/omarchy/shell.toml (12px = 1.0) via atomic rename and updates
-    // the desktop portal's text-scaling-factor alongside it without touching
-    // qtengine's fixed font size. Folio follows both live without double-scaling.
+    // ~/.config/omarchy/shell.toml (12px = 1.0) via atomic rename without
+    // changing the platform's font size. Folio follows that file live.
     void themeFollowsOmarchyTextSize()
     {
         QTemporaryDir config;
@@ -281,22 +280,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 0.75, 2000);
         QCOMPARE(QGuiApplication::font().pixelSize(), qRound(13 * 0.75));
 
-        // Portal text-scaling-factor must not double-scale while shell.toml sets base-size.
-        theme.portalSettingChanged("org.gnome.desktop.interface", "text-scaling-factor", QDBusVariant(1.25));
-        // Negative invariant: wait past Theme's 80 ms m_fontDebounce timer.
-        QTest::qWait(150);
-        QCOMPARE(theme.textScale(), 0.75);
-
-        // Removing both user and theme base-size falls back to the portal scale.
+        // Removing both user and theme base-size returns to the platform font size.
         QFile::remove(themeDir + "/theme/shell.toml");
         write(tmp, "[font]\n");
         QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
-        const qreal expectedPortal = Theme::textScaleFor((basePoints > 0 ? basePoints : 11.0) * 1.25);
-        QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(theme.textScale(), expectedPortal), 2000);
-
-        // Double-wrapped QDBusVariant (as Settings.Read returns) and reset to 1.0.
-        theme.portalSettingChanged("org.gnome.desktop.interface", "text-scaling-factor",
-                                   QDBusVariant(QVariant::fromValue(QDBusVariant(1.0))));
         QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(theme.textScale(), defaultScale), 2000);
 
         // UI glyphs scale with theme.textScale unless opted out (`scaled: false`).
