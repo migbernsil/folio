@@ -5212,6 +5212,10 @@ private slots:
         auto *said = f.pane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
         QVERIFY(said);
         QVERIFY(!said->isVisible());
+        // Drawn over the files, never under their names.
+        auto *files = said->parentItem()->property("item").value<QQuickItem *>();
+        QVERIFY(files && files->parentItem() == said->parentItem());
+        QVERIFY(said->z() > files->z());
 
         // 3. Keyboard sort stepping: S steps forward, Shift+S steps backward,
         //    each order said over the files for a moment.

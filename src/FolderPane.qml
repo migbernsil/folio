@@ -677,6 +677,9 @@ FocusScope {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 24
+                // Above the view, which the Loader makes after it: the files'
+                // names would show through otherwise.
+                z: 1
                 // Never wider than the files: in a narrow pane (a split, or
                 // large text) the words wrap rather than spill over the
                 // sidebar or the pane beside.
@@ -684,7 +687,9 @@ FocusScope {
                 width: Math.min(sortSaidRow.implicitWidth + 32, room)
                 height: sortSaidRow.implicitHeight + 18
                 radius: Math.min(height / 2, theme.radius > 0 ? height / 2 : 0)
-                color: theme.background
+                // A tooltip's colors, as it says what the sort button's tooltip
+                // does, set apart from the files behind it.
+                color: theme.tooltipBackground
                 border.width: 1
                 border.color: Qt.alpha(theme.foreground, 0.16)
                 opacity: 0
@@ -705,7 +710,7 @@ FocusScope {
                         width: Math.min(implicitWidth, Math.max(0, sortSaid.room - 32 - sortSaidGlyph.width - sortSaidRow.spacing))
                         wrapMode: Text.Wrap
                         text: sortSaid.text
-                        color: theme.brightForeground
+                        color: theme.tooltipForeground
                         size: 14
                     }
                 }
