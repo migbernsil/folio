@@ -5041,6 +5041,7 @@ private slots:
     void sortSaidStaysInsideANarrowPane()
     {
         QTemporaryDir dir;
+        QVERIFY(dir.isValid());
         write(dir.filePath("a.txt"), "x");
         write(dir.filePath("b.txt"), "xx");
         // Split at the window's narrowest: each pane is as narrow as Files makes one.
@@ -5048,22 +5049,82 @@ private slots:
         QVERIFY(f.ready);
         auto *said = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
         auto *words = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaidText"));
-        QVERIFY(said && words);
+        auto *fade = said ? said->findChild<QObject *>(QStringLiteral("sortSaidFade")) : nullptr;
+        QVERIFY(said && words && fade);
+        const QString longWords = QStringLiteral("Biggest first, then the next biggest, and so on down to the smallest");
+        const auto verifyContained = [&](const char *label) {
+            QTRY_VERIFY(said->isVisible());
+            // Let RowLayout and Row polish after a scale or text change.
+            QTRY_VERIFY(said->parentItem()->width() > 0 && said->parentItem()->height() > 0);
+            QTRY_VERIFY(words->width() > 0 && words->width() < words->property("implicitWidth").toReal());
+            QTRY_VERIFY(said->width() > words->width());
+            QTRY_VERIFY(said->height() > words->height());
+            const qreal room = said->parentItem()->width();
+            const qreal paneHeight = said->parentItem()->height();
+            const QString state = QStringLiteral("%1: room=%2 paneH=%3 said=(%4,%5 %6x%7) words=(%8x%9 lines=%10)")
+                                      .arg(QLatin1String(label))
+                                      .arg(room)
+                                      .arg(paneHeight)
+                                      .arg(said->x())
+                                      .arg(said->y())
+                                      .arg(said->width())
+                                      .arg(said->height())
+                                      .arg(words->width())
+                                      .arg(words->height())
+                                      .arg(words->property("lineCount").toInt());
+            QVERIFY2(words->property("lineCount").toInt() <= 2, qPrintable(state));
+            QVERIFY2(said->width() <= room - 24 + 0.5, qPrintable(state));
+            QVERIFY2(said->x() >= 0, qPrintable(state));
+            QVERIFY2(said->x() + said->width() <= room + 0.5, qPrintable(state));
+            QVERIFY2(said->y() >= 0, qPrintable(state));
+            QVERIFY2(said->height() <= paneHeight, qPrintable(state));
+            QVERIFY2(said->y() + said->height() <= paneHeight + 0.5, qPrintable(state));
+        };
         // Words longer than the pane is wide, as the sort orders' are at twice
         // the text size or in a long language: they wrap, and nothing reaches
         // past the files.
         QMetaObject::invokeMethod(said, "say", Q_ARG(QVariant, QStringLiteral("sort-size")),
-                                  Q_ARG(QVariant, QStringLiteral("Biggest first, then the next biggest, and so on down to the smallest")));
-        QTRY_VERIFY(said->isVisible());
-        const qreal room = said->parentItem()->width();
-        QVERIFY(room > 0);
-        // Laid out at the next frame: the words wrapped, the box as tall as them.
-        QTRY_VERIFY(words->width() > 0 && words->width() < words->property("implicitWidth").toReal());
-        QTRY_VERIFY(said->height() > words->height());
-        QVERIFY(said->width() > words->width());
-        QVERIFY(said->width() <= room - 24 + 0.5);
-        QVERIFY(said->x() >= 0);
-        QVERIFY(said->x() + said->width() <= room + 0.5);
+                                  Q_ARG(QVariant, longWords));
+        verifyContained("1.0x");
+        if (QTest::currentTestFailed())
+            return;
+
+        // At 2.0x textScale in the same narrow split pane, the two-line cap and
+        // elide keep the toast bounded vertically instead of overflowing the pane.
+        const qreal unscaledRoom = said->parentItem()->width();
+        QTemporaryDir configDir;
+        QVERIFY(configDir.isValid());
+        const auto configEnv = envGuard("XDG_CONFIG_HOME", configDir.path());
+        QVERIFY(QDir(configDir.path()).mkpath("omarchy"));
+        write(configDir.filePath("omarchy/shell.toml"), "[font]\nbase-size = 24\n");
+        f.theme.followSystemFont();
+        QTRY_COMPARE_WITH_TIMEOUT(f.theme.textScale(), 2.0, 2000);
+        // Wait for the widened sidebar to squeeze the split pane narrower.
+        QTRY_VERIFY(said->parentItem()->width() < unscaledRoom);
+        QMetaObject::invokeMethod(said, "say", Q_ARG(QVariant, QStringLiteral("sort-size")),
+                                  Q_ARG(QVariant, longWords));
+        verifyContained("2.0x");
+        if (QTest::currentTestFailed())
+            return;
+        QVERIFY(words->property("truncated").toBool());
+
+        // Re-pressing S mid-fade stops the fade first, snaps opacity back to 1,
+        // and keeps the toast visible instead of letting the old fade hide it.
+        QMetaObject::invokeMethod(f.rightPane, "focusView");
+        QTRY_VERIFY(f.rightPane->property("keys").toBool());
+        fade->setProperty("duration", 1500);
+        QTest::keyClick(f.window, Qt::Key_S);
+        QTRY_VERIFY_WITH_TIMEOUT(fade->property("running").toBool()
+                                     && said->opacity() > 0.0 && said->opacity() < 1.0,
+                                 2500);
+        QTest::keyClick(f.window, Qt::Key_S);
+        QTRY_VERIFY(!fade->property("running").toBool());
+        QCOMPARE(said->opacity(), 1.0);
+        QVERIFY(said->isVisible());
+        QTest::qWait(300);
+        QVERIFY(!fade->property("running").toBool());
+        QCOMPARE(said->opacity(), 1.0);
+        QVERIFY(said->isVisible());
     }
 
     void viewButtonsSortMenuAndKeyboardOrdering()

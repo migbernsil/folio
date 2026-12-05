@@ -670,8 +670,8 @@ FocusScope {
                 function say(glyphName, words) {
                     glyph = glyphName
                     text = words
-                    opacity = 1
                     sortSaidFade.stop()
+                    opacity = 1
                     sortSaidTimer.restart()
                 }
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -680,13 +680,14 @@ FocusScope {
                 // Above the view, which the Loader makes after it: the files'
                 // names would show through otherwise.
                 z: 1
+                clip: true
                 // Never wider than the files: in a narrow pane (a split, or
                 // large text) the words wrap rather than spill over the
                 // sidebar or the pane beside.
                 readonly property real room: Math.max(0, parent.width - 24)
                 width: Math.min(sortSaidRow.implicitWidth + 32, room)
                 height: sortSaidRow.implicitHeight + 18
-                radius: Math.min(height / 2, theme.radius > 0 ? height / 2 : 0)
+                radius: theme.radius > 0 ? Math.min(height / 2, Math.round(16 * theme.textScale)) : 0
                 // A tooltip's colors, as it says what the sort button's tooltip
                 // does, set apart from the files behind it.
                 color: theme.tooltipBackground
@@ -702,13 +703,16 @@ FocusScope {
                         id: sortSaidGlyph
                         anchors.verticalCenter: parent.verticalCenter
                         name: sortSaid.glyph
-                        color: theme.accent
+                        color: theme.tooltipForeground
                     }
                     FolioText {
                         objectName: "sortSaidText"
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.min(implicitWidth, Math.max(0, sortSaid.room - 32 - sortSaidGlyph.width - sortSaidRow.spacing))
                         wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignLeft
                         text: sortSaid.text
                         color: theme.tooltipForeground
                         size: 14
@@ -721,6 +725,7 @@ FocusScope {
                 }
                 NumberAnimation on opacity {
                     id: sortSaidFade
+                    objectName: "sortSaidFade"
                     running: false
                     to: 0
                     duration: 250
