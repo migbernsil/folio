@@ -588,7 +588,7 @@ FocusScope {
                     readonly property bool searching: backend.folder.loading && backend.folder.query.length > 0
                     visible: here.count === 0 && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                     text: searching ? qsTr("Searching…")
-                        : backend.folder.query ? qsTr("No matches")
+                        : backend.folder.query || backend.folder.narrow ? qsTr("No matches")
                         : plugins.views[backend.path] && plugins.views[backend.path].empty ? plugins.views[backend.path].empty : qsTr("Empty")
                 }
             }

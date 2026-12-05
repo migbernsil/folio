@@ -42,11 +42,16 @@ Rectangle {
         const narrowed = backend.folder.narrow
         narrowing = false
         if (narrowed.length > 0) {
-            searchField.text = narrowed
-            backend.folder.query = narrowed.trim()
-            searchField.forceActiveFocus()
-            searchField.cursorPosition = searchField.text.length
-            return
+            const q = narrowed.trim()
+            if (q.length > 0) {
+                searchField.text = narrowed
+                backend.folder.query = q
+                searchField.forceActiveFocus()
+                searchField.cursorPosition = searchField.text.length
+                return
+            }
+            backend.folder.narrow = ""
+            searchField.text = ""
         }
         searchField.forceActiveFocus()
         searchField.selectAll()
@@ -55,7 +60,7 @@ Rectangle {
     // names contain them, from the first key, and the typing goes on in the
     // field. With a search up, they go on its query instead.
     function narrowBy(text) {
-        if (backend.folder.query.length > 0) {
+        if (backend.folder.query.length > 0 || searchDelay.running) {
             searchField.text += text
             searchDelay.restart()
         } else {
@@ -91,10 +96,12 @@ Rectangle {
             }
         }
         // Going to another folder while typing (Alt+← and Alt+→ work from
-        // the field) ends the filter there too: what was typed was for the
-        // folder left, and the keyboard goes back to the files.
+        // the field) ends the filter or a pending search there too: what was
+        // typed was for the folder left, and the keyboard goes back to the files.
         function onPathChanged() {
-            if (!bar.narrowing)
+            const pendingSearch = searchDelay.running
+            searchDelay.stop()
+            if (!bar.narrowing && !pendingSearch)
                 return
             bar.narrowing = false
             searchField.text = ""
@@ -183,11 +190,13 @@ Rectangle {
                 else
                     searchDelay.restart()
             }
+            onActiveFocusChanged: if (!activeFocus && backend.folder.narrow === "") bar.narrowing = false
             // No name holds a /, so typing one while narrowing searches
             // every folder below for what's typed, as / does over the folder.
             Keys.onPressed: (event) => {
                 if (bar.narrowing && event.text === "/") {
-                    bar.search()
+                    if (backend.path !== "recent:")
+                        bar.search()
                     event.accepted = true
                 }
             }
@@ -195,7 +204,7 @@ Rectangle {
             // folder: into a folder (which ends the narrowing), or a file in
             // its app. ↓ goes to the matches instead, to pick another.
             function openFirst() {
-                if (backend.folder.narrow.length === 0) {
+                if (backend.folder.narrow.trim().length === 0) {
                     bar.endSearch()
                     return
                 }
@@ -209,7 +218,7 @@ Rectangle {
             function toResults() {
                 searchDelay.stop()
                 if (bar.narrowing) {
-                    if (backend.folder.narrow.length === 0)
+                    if (backend.folder.narrow.trim().length === 0)
                         bar.endSearch()
                     else
                         bar.editDone()

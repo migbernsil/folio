@@ -1,7 +1,7 @@
 import QtQuick
 
 // The orders a folder can be in, plus whether folders group ahead of files
-// (off by default, like macOS Finder). S steps through the orders from the keyboard.
+// (off by default, like macOS Finder). Ctrl+S steps through the orders from the keyboard.
 FolioMenu {
     id: menu
 

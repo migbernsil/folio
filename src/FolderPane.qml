@@ -17,8 +17,8 @@ FocusScope {
     readonly property var paneFileOps: fileOps
     property bool closable: false
     signal closeRequested()
-    // Each sort order, for the sidebar's button and its menu, and for Alt+S
-    // and Alt+Shift+S.
+    // Each sort order, for the sidebar's button and its menu, and for Ctrl+S
+    // and Ctrl+Shift+S.
     readonly property var sortOrders: [
         { mode: "name", label: qsTr("Name"), glyph: "sort-name", tip: qsTr("Sorted by name") },
         { mode: "kind", label: qsTr("Kind"), glyph: "sort-kind", tip: qsTr("Sorted by kind") },
@@ -27,7 +27,7 @@ FocusScope {
         { mode: "size", label: qsTr("Size"), glyph: "sort-size", tip: qsTr("Biggest first") }
     ]
     readonly property var currentSort: sortOrders.find(o => o.mode === backend.folder.sortMode) || sortOrders[0]
-    // S and Shift+S, through the sort orders.
+    // Ctrl+S and Ctrl+Shift+S, through the sort orders.
     function stepSort(by) {
         const i = sortOrders.findIndex(o => o.mode === backend.folder.sortMode)
         backend.chooseSort(sortOrders[(i + by + sortOrders.length) % sortOrders.length].mode)
@@ -265,11 +265,13 @@ FocusScope {
     Shortcut { sequences: ["Alt+Right", "Forward"]; enabled: pane.viewKeys; onActivated: backend.forward() }
     Shortcut { sequence: "Alt+Home"; enabled: pane.viewKeys; onActivated: backend.navigate(places.home) }
     Shortcut { sequence: "Ctrl+H"; enabled: pane.viewKeys; onActivated: backend.folder.showHidden = !backend.folder.showHidden }
-    // Alt+S steps through the sort orders, Alt+Shift+S back; Ctrl+S toggles
-    // folders first. With a modifier, so that S, like every letter, is typed
-    // to narrow the folder.
-    Shortcut { sequence: "Alt+S"; enabled: pane.keys; onActivated: pane.stepSort(1) }
-    Shortcut { sequence: "Alt+Shift+S"; enabled: pane.keys; onActivated: pane.stepSort(-1) }
+    // Ctrl+S steps through the sort orders, Ctrl+Shift+S back; Ctrl+Alt+S
+    // toggles folders first. With a modifier, so that S, like every letter,
+    // is typed to narrow the folder.
+    Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(1) }
+    Shortcut { sequence: "Ctrl+Shift+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(-1) }
+    Shortcut { sequence: "Ctrl+Alt+S"; enabled: pane.viewKeys; onActivated: backend.setFoldersFirst(!backend.folder.foldersFirst) }
+    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
     // A letter or a digit typed over the files narrows the folder to the
     // items whose names have what's typed (see PathBar.narrowBy). Whatever
     // the view leaves (it takes the arrows and paging) comes up to here.
@@ -281,8 +283,6 @@ FocusScope {
             event.accepted = true
         }
     }
-    Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: backend.setFoldersFirst(!backend.folder.foldersFirst) }
-    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
 
     // A drive being ejected can't be in use: a pane showing a folder on it
     // goes home, and its preview closes.
@@ -390,11 +390,13 @@ FocusScope {
         // Narrowed, the cursor goes to the first match, for Enter to open it;
         // no longer narrowed, it stays on the item it was on.
         function onNarrowChanged() {
-            if (!view.item || backend.folder.path !== pane.loadedPath)
+            if (!view.item || backend.folder.path !== pane.loadedPath || backend.folder.query.length > 0)
                 return
             pane.cursorLetGo = false
             view.item.select(backend.folder.narrow.length > 0 ? -1 : backend.folder.indexOfPath(pane.lastPath), false)
-            pane.lastPath = backend.folder.get(view.item.currentIndex).path || ""
+            const path = backend.folder.get(view.item.currentIndex).path
+            if (path)
+                pane.lastPath = path
         }
         // A folder arriving selects where we came from (or the first item);
         // the same folder re-read (a remembered listing refreshed, or files

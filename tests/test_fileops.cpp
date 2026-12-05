@@ -371,6 +371,18 @@ private slots:
         QCOMPARE(model.narrow(), QString());
         QVERIFY(loaded.wait(3000));
         QCOMPARE(names(), QString("beach2.jpg, inside"));
+
+        // Narrowing before an uncached folder finishes loading must not filter
+        // stale rows from the folder just left, and applies once the new one loads.
+        QVERIFY(QDir(dir.path()).mkpath("Beach photos/inside/nested"));
+        write(dir.filePath("Beach photos/inside/beta.txt"), "x");
+        model.setPath(dir.filePath("Beach photos/inside"));
+        model.setNarrow("b");
+        QCOMPARE(model.count(), 0);
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(names(), QString("beta.txt"));
+        model.setNarrow("");
+        QCOMPARE(names(), QString("beta.txt, nested"));
     }
 
     void narrowingStartsOnALetterOrADigit()

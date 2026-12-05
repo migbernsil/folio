@@ -141,7 +141,7 @@ void FolderModel::ensurePathIndex() const {
 
 void FolderModel::clearEntries() {
     m_staleClear.stop();
-    if (!m_entries.isEmpty())
+    if (!m_entries.isEmpty() || !m_listed.isEmpty())
         setEntries({});
 }
 
@@ -238,16 +238,18 @@ void FolderModel::setPath(const QString &path, const QString &sort, bool folders
 void FolderModel::setQuery(const QString &query) {
     if (query == m_query)
         return;
+    m_query = query;
     // A search lists matches of its own, from every folder below.
-    if (!query.isEmpty() && !m_narrow.isEmpty()) {
+    const bool clearedNarrow = !m_query.isEmpty() && !m_narrow.isEmpty();
+    if (clearedNarrow) {
         m_narrow.clear();
         m_listed.clear();
-        emit narrowChanged();
     }
-    m_query = query;
     // Search results are a flat list.
     if (!m_query.isEmpty())
         forgetExpanded();
+    if (clearedNarrow)
+        emit narrowChanged();
     emit queryChanged();
     setSelected({});
     if (m_parsing)
@@ -277,11 +279,17 @@ void FolderModel::setNarrow(const QString &narrow) {
         return;
     if (m_narrow.isEmpty()) {
         // Narrowing starts from the folder as it's shown, its folder counts
-        // included; folders opened in place close, as for a search.
+        // included; folders opened in place close, as for a search. If the
+        // previous folder is still on screen while a new one loads, don't
+        // carry its stale rows into the filter.
         m_listed.clear();
-        for (const Entry &e : std::as_const(m_entries))
-            if (e.depth == 0)
-                m_listed.push_back(e);
+        if (m_staleClear.isActive()) {
+            m_staleClear.stop();
+        } else {
+            for (const Entry &e : std::as_const(m_entries))
+                if (e.depth == 0)
+                    m_listed.push_back(e);
+        }
         forgetExpanded();
     }
     m_narrow = narrow;
@@ -295,10 +303,10 @@ void FolderModel::setNarrow(const QString &narrow) {
     m_pathIndexDirty = true;
     endResetModel();
     emit countChanged();
-    emit narrowChanged();
     // What's no longer shown is no longer selected, so nothing out of sight
     // is copied, moved or deleted.
     pruneSelection();
+    emit narrowChanged();
     // Folders counted while out of sight are counted again.
     if (m_narrow.isEmpty())
         countFolders(m_generation);
@@ -1546,9 +1554,17 @@ void FolderModel::countFolders(quint64 generation) {
 
     const bool showHidden = m_showHidden;
     auto *watcher = new QFutureWatcher<QVector<FolderRef>>(this);
-    connect(watcher, &QFutureWatcherBase::resultsReadyAt, this, [this, watcher, generation](int from, int to) {
+    // Lazily maps path -> m_listed row while narrowed so updating m_listed
+    // stays O(1) per folder instead of scanning linearly on every count.
+    auto listedIndex = std::make_shared<QHash<QString, int>>();
+    connect(watcher, &QFutureWatcherBase::resultsReadyAt, this, [this, watcher, generation, listedIndex](int from, int to) {
         if (generation != m_generation)
             return;
+        if (!m_narrow.isEmpty() && listedIndex->isEmpty() && !m_listed.isEmpty()) {
+            listedIndex->reserve(m_listed.size());
+            for (int row = 0; row < m_listed.size(); ++row)
+                listedIndex->insert(m_listed[row].path, row);
+        }
         QVector<int> updated;
         for (int i = from; i < to; ++i) {
             for (const auto &summary : watcher->resultAt(i)) {
@@ -1558,6 +1574,11 @@ void FolderModel::countFolders(quint64 generation) {
                 if (row < 0)
                     continue;
                 m_entries[row].itemCount = summary.count;
+                if (!m_narrow.isEmpty()) {
+                    if (const auto it = listedIndex->constFind(summary.path);
+                        it != listedIndex->cend() && *it < m_listed.size() && m_listed[*it].path == summary.path)
+                        m_listed[*it].itemCount = summary.count;
+                }
                 updated.push_back(row);
             }
         }
