@@ -5180,7 +5180,13 @@ private slots:
         chooseFromMenu(0, QStringLiteral("name"), QStringLiteral("sort-name"), QStringLiteral("Sorted by name"));
         QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
 
-        // 3. Keyboard sort stepping: S steps forward, Shift+S steps backward.
+        // What's picked from the menu is in sight there: nothing is said over the files.
+        auto *said = f.pane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
+        QVERIFY(said);
+        QVERIFY(!said->isVisible());
+
+        // 3. Keyboard sort stepping: S steps forward, Shift+S steps backward,
+        //    each order said over the files for a moment.
         QMetaObject::invokeMethod(f.pane, "focusView");
         QTRY_VERIFY(f.pane->property("keys").toBool());
         const QList<QPair<QString, QString>> cycle{
@@ -5194,10 +5200,16 @@ private slots:
             QTest::keyClick(f.window, Qt::Key_S);
             QTRY_COMPARE(f.backend->folder()->sortMode(), mode);
             QCOMPARE(sortBtn->property("glyph").toString(), glyph);
+            QVERIFY(said->isVisible());
+            QCOMPARE(said->property("glyph").toString(), glyph);
+            QCOMPARE(said->property("text").toString(), sortBtn->property("text").toString());
         }
         QTest::keyClick(f.window, Qt::Key_S, Qt::ShiftModifier);
         QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
         QCOMPARE(sortBtn->property("glyph").toString(), QStringLiteral("sort-size"));
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Biggest first"));
+        // It goes by itself.
+        QTRY_VERIFY_WITH_TIMEOUT(!said->isVisible(), 3000);
 
         // 4. Opening SortMenu while editing the path (Ctrl+L) dismisses path editing first
         //    so PathBar's focus-loss handler cannot steal focus out from under the menu.
@@ -5219,8 +5231,11 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
         QTRY_VERIFY(f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"zdir", "alpha.txt", "beta.png", "gamma.txt"}));
+        QVERIFY(said->isVisible());
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Folders first"));
         QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
         QTRY_VERIFY(!f.backend->foldersFirst());
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Folders mixed in"));
         QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
 
         f.window->setProperty("helpVisible", true);

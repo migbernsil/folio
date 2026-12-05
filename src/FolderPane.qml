@@ -31,6 +31,13 @@ FocusScope {
     function stepSort(by) {
         const i = sortOrders.findIndex(o => o.mode === backend.folder.sortMode)
         backend.chooseSort(sortOrders[(i + by + sortOrders.length) % sortOrders.length].mode)
+        // The sort button is out at the sidebar's foot: the order chosen
+        // from the keyboard is said over the files, where the eyes are.
+        sortSaid.say(currentSort.glyph, currentSort.tip)
+    }
+    function toggleFoldersFirst() {
+        backend.setFoldersFirst(!backend.folder.foldersFirst)
+        sortSaid.say("folder", backend.folder.foldersFirst ? qsTr("Folders first") : qsTr("Folders mixed in"))
     }
     // How far this pane's path bar reaches left, over the sidebar, so the
     // first pane's path starts at the window's edge.
@@ -267,7 +274,7 @@ FocusScope {
     // S steps through the sort orders, Shift+S back; Ctrl+S toggles folders first.
     Shortcut { sequence: "S"; enabled: pane.keys; onActivated: pane.stepSort(1) }
     Shortcut { sequence: "Shift+S"; enabled: pane.keys; onActivated: pane.stepSort(-1) }
-    Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: backend.setFoldersFirst(!backend.folder.foldersFirst) }
+    Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: pane.toggleFoldersFirst() }
     Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
 
     // A drive being ejected can't be in use: a pane showing a folder on it
@@ -648,6 +655,63 @@ FocusScope {
                     : plugins.views[backend.path] && plugins.views[backend.path].empty
                       ? plugins.views[backend.path].empty : qsTr("This folder is empty")
                 color: theme.secondaryForeground
+            }
+
+            // The order just chosen from the keyboard (a sort order, or
+            // folders first or not), for a moment, over the files' foot: its
+            // icon and its name, as the sort button's tooltip and menu say
+            // them. It takes no clicks and moves nothing. The sort menu
+            // doesn't need it: what's picked there is in sight.
+            Rectangle {
+                id: sortSaid
+                objectName: "sortSaid"
+                property string glyph: ""
+                property string text: ""
+                function say(glyphName, words) {
+                    glyph = glyphName
+                    text = words
+                    opacity = 1
+                    sortSaidFade.stop()
+                    sortSaidTimer.restart()
+                }
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 24
+                width: sortSaidRow.implicitWidth + 32
+                height: sortSaidRow.implicitHeight + 18
+                radius: Math.min(height / 2, theme.radius > 0 ? height / 2 : 0)
+                color: theme.background
+                border.width: 1
+                border.color: Qt.alpha(theme.foreground, 0.16)
+                opacity: 0
+                visible: opacity > 0
+                Row {
+                    id: sortSaidRow
+                    anchors.centerIn: parent
+                    spacing: 10
+                    Glyph {
+                        anchors.verticalCenter: parent.verticalCenter
+                        name: sortSaid.glyph
+                        color: theme.accent
+                    }
+                    FolioText {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: sortSaid.text
+                        color: theme.brightForeground
+                        size: 14
+                    }
+                }
+                Timer {
+                    id: sortSaidTimer
+                    interval: 1200
+                    onTriggered: sortSaidFade.start()
+                }
+                NumberAnimation on opacity {
+                    id: sortSaidFade
+                    running: false
+                    to: 0
+                    duration: 250
+                }
             }
 
             // Ctrl+scroll over the grid or the list steps its size, as Ctrl+=
