@@ -34,6 +34,10 @@ class FolderModel : public QAbstractListModel, public QQmlParserStatus {
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     // Set, the folder lists what matches it here and in every folder below.
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    // Set, the folder lists only its own items whose names contain it
+    // (ignoring case), as typed over the view. Unlike a query it looks no
+    // deeper and reads nothing again: it narrows what's already listed.
+    Q_PROPERTY(QString narrow READ narrow WRITE setNarrow NOTIFY narrowChanged)
     // The items a plugin's view lists, as Plugins::views gives them.
     Q_PROPERTY(QVariantList items READ items WRITE setItems NOTIFY itemsChanged)
     // A file chooser's filter: only files that fit it are listed (see fits()).
@@ -102,6 +106,11 @@ public:
     void setPath(const QString &path, const QString &sort, bool foldersFirst);
     QString query() const { return m_query; }
     void setQuery(const QString &query);
+    QString narrow() const { return m_narrow; }
+    void setNarrow(const QString &narrow);
+    // Whether a key's text starts narrowing: one letter or digit, in any
+    // script (QML's regular expressions don't know Unicode's categories).
+    Q_INVOKABLE static bool startsNarrowing(const QString &text);
     QVariantList items() const { return m_items; }
     void setItems(const QVariantList &items);
     QStringList filter() const { return m_filter; }
@@ -111,6 +120,7 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
     // By path, for Recents, where two files from different folders can
@@ -204,6 +214,9 @@ public:
     // inherits) when the pattern has a slash, else a glob for its name,
     // ignoring case. An empty filter fits everything.
     static bool fits(const QStringList &filter, const Entry &entry);
+    // The folder's own items (not those of folders opened under them) whose
+    // names match `narrow` as a search's do; an empty `narrow` keeps them all.
+    static QVector<Entry> narrowed(const QVector<Entry> &entries, const QString &narrow);
     // The type of a file its extension could not name, from what it holds: this opens the file, so never on the UI thread.
     static QString typeByContent(const QString &path, const QString &mime);
     // Everything under `root` whose name contains `query` (ignoring case),
@@ -228,6 +241,7 @@ signals:
     void sortModeChanged();
     void foldersFirstChanged();
     void queryChanged();
+    void narrowChanged();
     void itemsChanged();
     void filterChanged();
     void selectionChanged();
@@ -252,7 +266,7 @@ private:
     void remember();
     static bool sameListing(const QVector<Entry> &a, const QVector<Entry> &b);
     void setError(const QString &error);
-    void countFolders(quint64 generation);
+    void countFolders(quint64 generation, bool again = false);
 
     QString m_path;
     QVector<Entry> m_entries;
@@ -281,6 +295,9 @@ private:
     QString m_sort = "name";
     bool m_foldersFirst = false;
     QString m_query;
+    QString m_narrow;
+    // Everything listed, while `m_narrow` shows only part of it.
+    QVector<Entry> m_listed;
     QVariantList m_items;
     QStringList m_filter;
     quint64 m_generation = 0;
@@ -288,6 +305,12 @@ private:
     // search and folder counts, so work that's been overtaken (more typing,
     // another folder, the model gone) stops early.
     std::shared_ptr<std::atomic<quint64>> m_latest = std::make_shared<std::atomic<quint64>>(0);
+    // The newest folder count's generation, shared with the background count
+    // so a newer recount or navigation cancels an in-flight count at once.
+    quint64 m_countGeneration = 0;
+    std::shared_ptr<std::atomic<quint64>> m_latestCount = std::make_shared<std::atomic<quint64>>(0);
+    // Whether a full recount is deferred (requested while loading) or under way.
+    bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QTimer m_staleClear;

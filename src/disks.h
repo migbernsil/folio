@@ -36,10 +36,24 @@ struct Disk {
     // udisks' own guess that it belongs to the computer rather than being
     // a device plugged into it.
     bool hintSystem = false;
+    // udisks asks UIs to hide it (EFI/recovery partitions, udev UDISKS_IGNORE).
+    bool hintIgnore = false;
     // Part of it makes up another device (an LVM volume group, a RAID
     // array) or is swap in use. Whatever is mounted from those can't be
     // followed back here, so it may hold the system without saying so.
     bool inUse = false;
+    // A mounted filesystem belonging to this disk (a partition, the whole
+    // disk, or an unlocked encrypted volume).
+    struct Volume {
+        QString block;
+        QString device;
+        QString type;
+        QString label;
+        QString uuid;
+        QStringList mounts;
+        bool hintIgnore = false;
+    };
+    QList<Volume> volumes;
     // Where anything on it is mounted, and the filesystems mounted there,
     // which have to let go before the disk can be written.
     QStringList mounts;

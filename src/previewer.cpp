@@ -7,6 +7,10 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QImageReader>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QTimer>
@@ -416,6 +420,46 @@ void Previewer::open() {
         qWarning("%s", qPrintable(problem));
     else
         emit opened();
+}
+
+namespace {
+class CopyReleaseGuard : public QObject {
+public:
+    explicit CopyReleaseGuard(QQuickWindow *window) : QObject(window), m_window(window) {
+        setObjectName("folioCopyReleaseGuard");
+        m_window->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (watched != m_window)
+            return false;
+        const auto finish = [&] {
+            setObjectName({});
+            m_window->removeEventFilter(this);
+            deleteLater();
+        };
+        if (event->type() == QEvent::KeyRelease) {
+            if (static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy)) {
+                auto *focused = m_window->activeFocusItem();
+                finish();
+                return focused && focused->metaObject()->indexOfMethod("copyToClipboard()") >= 0;
+            }
+        } else if (event->type() == QEvent::WindowDeactivate) {
+            finish();
+        }
+        return false;
+    }
+
+private:
+    QQuickWindow *m_window;
+};
+} // namespace
+
+void Previewer::suppressCopyRelease(QObject *window) {
+    auto *quickWindow = qobject_cast<QQuickWindow *>(window);
+    if (quickWindow && !quickWindow->findChild<QObject *>("folioCopyReleaseGuard", Qt::FindDirectChildrenOnly))
+        new CopyReleaseGuard(quickWindow);
 }
 
 void Previewer::setIndex(int index, bool report) {

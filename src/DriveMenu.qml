@@ -6,7 +6,7 @@ import QtQuick
 FolioMenu {
     id: menu
 
-    // The sidebar's row for the drive: {name, path, release}.
+    // The sidebar's row for the drive: {name, path, release, identity}.
     property var drive: ({})
     // What udisks knows of it (fileOps.driveAt), or empty.
     property var disk: ({})
@@ -31,7 +31,7 @@ FolioMenu {
     FolioMenuItem {
         shown: !!menu.drive.release
         text: menu.drive.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
-        onTriggered: places.eject(menu.drive.path)
+        onTriggered: places.eject(menu.drive.path, menu.drive.identity)
     }
     MenuLine { shown: menu.disk.id !== undefined }
     FolioMenuItem {

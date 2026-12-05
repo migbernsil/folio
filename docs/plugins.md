@@ -34,8 +34,8 @@ place of `/usr/share/folio/plugins` (the user's folder still wins).
 
 ## A complete example
 
-This plugin lists the remote folders bookmarked in GTK's bookmarks (the
-`sftp://` and `smb://` lines Folio's Pinned section leaves out) in a sidebar
+This plugin lists the remote folders in Folio's bookmarks (the
+`sftp://` and `smb://` entries Folio's Pinned section leaves out) in a sidebar
 section called Servers, opens them through GVfs, and adds Share > Upload To
 with one entry per server.
 
@@ -54,7 +54,7 @@ with one entry per server.
 ```json
 {
   "folio": 1,
-  "requires": ["gio"],
+  "requires": ["jq", "gio"],
   "poll": { "command": ["./servers"], "every": 60 },
   "section": { "title": "Servers" },
   "actions": [
@@ -69,27 +69,33 @@ the Upload To menu:
 
 ```sh
 #!/bin/sh
-# Lists the remote bookmarks in GTK's bookmarks file, one item per server.
-bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/bookmarks"
+# Lists Folio's remote bookmarks, one item per server.
+bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/folio/bookmarks.json"
 
-# A bookmark's label can hold quotes or backslashes, which JSON escapes.
-quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+[ -r "$bookmarks" ] || { printf '{"items":[]}\n'; exit 0; }
 
-printf '{"items":['
-grep -E '^(sftp|smb|davs?|ftp)://' "$bookmarks" 2>/dev/null | {
-  separator=
-  while read -r url label; do
-    # Bookmarks without a label go by their server's name.
-    host=${url#*://}
-    host=${host%%/*}
-    scheme=$(printf '%s' "${url%%://*}" | tr 'a-z' 'A-Z')
-    printf '%s{"id":%s,"name":%s,"icon":"server.svg","subtitle":"%s",' \
-      "$separator" "$(quote "$url")" "$(quote "${label:-$host}")" "$scheme"
-    printf '"details":[["Address",%s]],"open":{"mount":%s}}' "$(quote "$url")" "$(quote "$url")"
-    separator=,
-  done
-}
-printf ']}\n'
+jq -sc '
+  if length == 1 and (.[0] | type) == "array" then
+    {
+      items: [
+        .[0][]
+        | select((.uri? // "") | test("^(sftp|smb|davs?|ftp)://"))
+        | (.uri | sub("^[^:]+://"; "") | split("/")[0]) as $host
+        | (.uri | split("://")[0] | ascii_upcase) as $scheme
+        | {
+            id: .uri,
+            name: (if (.label // "") == "" then $host else .label end),
+            icon: "server.svg",
+            subtitle: $scheme,
+            details: [["Address", .uri]],
+            open: { mount: .uri }
+          }
+      ]
+    }
+  else
+    { items: [] }
+  end
+' "$bookmarks" 2>/dev/null || printf '{"items":[]}\n'
 ```
 
 `upload`, which Folio runs with the selected files as its arguments and the

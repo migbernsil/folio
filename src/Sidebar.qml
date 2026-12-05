@@ -424,7 +424,7 @@ Rectangle {
                 }
             }
 
-            // Pinned folders from anywhere, kept in GTK's bookmarks. While a
+            // Pinned folders from anywhere, kept in Folio's bookmarks. While a
             // folder is dragged over the sidebar, the section shows (even
             // empty) as the place to drop it.
             SectionLabel { text: qsTr("Pinned"); visible: places.pinned.length > 0 || sidebar.dragging }
@@ -559,7 +559,7 @@ Rectangle {
                         visible: driveRow.modelData.release !== "" && (driveRow.hovered || hovered || driveRow.keyed)
                         glyph: "eject"
                         text: driveRow.modelData.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
-                        onClicked: places.eject(driveRow.modelData.path)
+                        onClicked: places.eject(driveRow.modelData.path, driveRow.modelData.identity)
                     }
                 }
             }

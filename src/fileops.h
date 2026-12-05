@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDateTime>
+#include <QTimer>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -28,12 +29,16 @@ class FileOps : public QObject {
     Q_PROPERTY(int cutCount READ cutCount NOTIFY clipboardChanged)
     Q_PROPERTY(QVariantMap clash READ clash NOTIFY clashChanged)
     Q_PROPERTY(QString undoName READ undoName NOTIFY historyChanged)
+    // What letting go of the files dragged over a folder would do, "Copy to
+    // Pictures" or "Move to Pictures"; empty with no drag over one.
+    Q_PROPERTY(QString dropHint READ dropHint NOTIFY dropHintChanged)
 
 public:
     explicit FileOps(QObject *parent = nullptr);
     ~FileOps() override;
 
     QString busy() const { return m_busy; }
+    QString dropHint() const { return m_dropHint; }
     // How far the work under way has got (0..1), or -1 when there is no
     // known fraction yet (idle, measuring folders, or open-ended work).
     qreal progress() const { return m_progress; }
@@ -103,12 +108,17 @@ public:
     Q_INVOKABLE void yank(const QStringList &paths);
     Q_INVOKABLE void paste(const QString &folder);
     // Files dropped on a folder: moved when they're on the same drive,
-    // copied from another drive. Dropping something where it already is
-    // does nothing.
-    Q_INVOKABLE void dropInto(const QList<QUrl> &urls, const QString &folder);
+    // copied from another drive, or as Ctrl (copy) and Shift (move) say.
+    // Returns Qt::MoveAction when every file moved, Qt::CopyAction when
+    // copied (or some of each), and Qt::IgnoreAction when refused.
+    Q_INVOKABLE int dropInto(const QList<QUrl> &urls, const QString &folder);
     // Whether these can be dropped on `folder`: not onto themselves, and
     // not into the trash, which only Delete fills.
     Q_INVOKABLE bool canDrop(const QList<QUrl> &urls, const QString &folder) const;
+    // Files are held over `folder`, or have left it: dropHint says what a
+    // drop there would do, following Ctrl and Shift as they're pressed.
+    Q_INVOKABLE void hoverDrop(const QList<QUrl> &urls, const QString &folder);
+    Q_INVOKABLE void leaveDrop(const QString &folder);
     // Files as a text/uri-list, for dragging them somewhere, and back from
     // dropped URLs to the paths of the local ones. QUrl escapes what a
     // path may hold but a URI can't (a "#" or "?" in a name).
@@ -289,6 +299,15 @@ public:
     // How transfer() takes the paths: copied, moved, or as a drop takes
     // them, each moved from the folder's drive and copied from any other.
     enum Mode { Copy, Move, Drop };
+    // What a drop does with these keys held: Ctrl copies, Shift moves, and
+    // neither leaves it to the drives (see dropInto).
+    static Mode dropMode(Qt::KeyboardModifiers modifiers);
+    // What a drop does with its files: each is moved or copied by its own
+    // drive, so files from several drives can be some of each.
+    enum DropAction { Copies, Moves, MovesSomeCopiesOthers };
+    static DropAction dropAction(const QStringList &paths, const QString &folder, Mode mode);
+    // What dropHint says for a drop that does this into `folder`.
+    static QString dropHintFor(DropAction action, const QString &folder);
     // What to do when a name is taken: put it beside under a "(copy)" name,
     // leave it, or replace what's there (sending that to the trash), which
     // for a folder onto a folder merges them, each clash inside replaced.
@@ -315,6 +334,7 @@ signals:
     void activateRequested();
     void clashChanged();
     void historyChanged();
+    void dropHintChanged();
     // A drive mounted at `root` is about to be changed: whatever shows a
     // folder on it leaves.
     void releasing(const QString &root);
@@ -359,6 +379,17 @@ private:
     // Copies or moves, first asking about each name that's taken, then off
     // the UI thread, showing how far it's got meanwhile.
     void transferInBackground(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard);
+    // The drag is over, or what it was held over is gone: no hint.
+    void endHover();
+    void refreshDropHint();
+
+protected:
+    // A drag that ends (dropped, cancelled, or carried out of the window)
+    // ends the hint, whether or not what it was held over is still there
+    // to say it left.
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
     void startTransfer(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard,
                        const QHash<QString, Choice> &choices = {}, bool duplicating = false);
     // Remembers a change for undo, forgetting what was undone before it.
@@ -374,6 +405,13 @@ private:
 
     QString m_busy;
     qreal m_progress = -1;
+    // The drag held over a folder, for dropHint.
+    QList<QUrl> m_hoverUrls;
+    QString m_hoverFolder;
+    // What the drop would do with no key held, worked out once per folder.
+    DropAction m_hoverUnkeyed = Copies;
+    QString m_dropHint;
+    QTimer m_hoverKeys;
     // The clipboard's cut items, read once each time it changes.
     QSet<QString> m_cut;
     std::shared_ptr<Job> m_job;

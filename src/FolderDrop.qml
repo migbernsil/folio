@@ -36,13 +36,52 @@ DropArea {
     }
 
     keys: ["text/uri-list"]
-    onEntered: (drag) => { drag.accepted = takes(drag) }
-    onPositionChanged: (drag) => { drag.accepted = takes(drag) }
+    // What a drop here would do is said in the window while it's held
+    // here: copy or move, as Ctrl and Shift choose.
+    property string hovering: ""
+    function unhover() {
+        if (hovering.length === 0)
+            return
+        fileOps.leaveDrop(hovering)
+        hovering = ""
+    }
+    function hover(drag, entered) {
+        drag.accepted = takes(drag)
+        if (!drag.accepted) {
+            unhover()
+            return
+        }
+        if (entered || hovering !== folder || !fileOps.dropHint) {
+            if (hovering.length > 0 && hovering !== folder)
+                fileOps.leaveDrop(hovering)
+            hovering = folder
+            fileOps.hoverDrop(drag.urls, folder)
+        }
+    }
+    onEntered: (drag) => hover(drag, true)
+    onPositionChanged: (drag) => hover(drag, false)
+    onExited: unhover()
+    onFolderChanged: unhover()
+    onEnabledChanged: unhover()
+    Component.onDestruction: unhover()
     onDropped: (drop) => {
+        unhover()
         if (!takes(drop))
             return
-        fileOps.dropInto(drop.urls, folder)
-        drop.accept(drop.supportedActions & Qt.MoveAction ? Qt.MoveAction : drop.proposedAction)
+        const action = fileOps.dropInto(drop.urls, folder)
+        if (action === Qt.IgnoreAction) {
+            drop.accepted = false
+            return
+        }
+        const moved = action === Qt.MoveAction
+        // The app the files came from hears what was done with them: one
+        // that removes what was moved mustn't hear of a move when they
+        // were copied (Ctrl held, or onto another drive).
+        // One that offers only a move is told nothing was done to its files,
+        // which is so: they were copied, and are still where they were.
+        drop.accept(moved && (drop.supportedActions & Qt.MoveAction) ? Qt.MoveAction
+                    : drop.supportedActions & Qt.CopyAction ? Qt.CopyAction
+                    : moved ? drop.proposedAction : Qt.IgnoreAction)
     }
 
     Rectangle {

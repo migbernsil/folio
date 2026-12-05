@@ -38,7 +38,7 @@ Item {
     // In the list, a tree: each level indented, and a folder's arrow opens
     // it in place (or closes it).
     property bool tree: false
-    // The list's size step: the row's height and picture grow with it, the
+    // The pane's size step: the row's height and picture grow with it, the
     // name and details don't, as with the grid's tiles.
     property real zoom: 1
     readonly property int picture: Math.round(20 * zoom * theme.textScale)
@@ -123,7 +123,15 @@ Item {
             implicitHeight: row.picture
             Image {
                 id: thumb
-                anchors.fill: parent
+                // Laid out at the picture's own shape, centred in the square,
+                // so the mask rounds its corners: a video's frame fills the
+                // square, a picture or a page (a PDF's) shows whole.
+                readonly property bool crop: row.kind === "video"
+                readonly property size natural: implicitWidth > 0 ? Qt.size(implicitWidth, implicitHeight) : Qt.size(1, 1)
+                readonly property real fit: Math.min(parent.width / natural.width, parent.height / natural.height)
+                width: crop ? parent.width : natural.width * fit
+                height: crop ? parent.height : natural.height * fit
+                anchors.centerIn: parent
                 layer.enabled: theme.radius > 0 && status === Image.Ready
                 layer.effect: MultiEffect {
                     maskEnabled: true
@@ -132,8 +140,7 @@ Item {
                     maskSpreadAtMin: 1
                 }
                 asynchronous: true
-                // Pictures fill the square; a page (a PDF's) shows whole.
-                fillMode: row.kind === "image" || row.kind === "video" ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+                fillMode: crop ? Image.PreserveAspectCrop : Image.Stretch
                 // A small picture of any file there's one of, as the tiles
                 // have; a text's opening lines would be unreadable this
                 // small, and folders and plugins' items keep their glyph.
@@ -143,7 +150,7 @@ Item {
             }
             Rectangle {
                 id: rowMask
-                anchors.fill: parent
+                anchors.fill: thumb
                 radius: Math.min(4, theme.radius)
                 visible: false
                 layer.enabled: thumb.layer.enabled

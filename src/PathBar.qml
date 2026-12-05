@@ -17,7 +17,7 @@ Rectangle {
 
     function editPath() {
         searchDelay.stop()
-        if (backend.folder.query.length === 0)
+        if (backend.folder.query.length === 0 && backend.folder.narrow.length === 0)
             searchField.text = ""
         if (!editing) {
             pathField.text = backend.typedPath()
@@ -32,16 +32,51 @@ Rectangle {
     }
     // /: search this folder and every folder below it, as you type. The
     // results replace the folder until Escape, or until going elsewhere.
-    readonly property bool searching: backend.folder.query.length > 0 || searchFocused
+    readonly property bool searching: backend.folder.query.length > 0 || backend.folder.narrow.length > 0 || searchFocused
     readonly property bool searchFocused: searchField.activeFocus
+    // Whether the field narrows this folder to what's typed, rather than
+    // searching every folder below it.
+    property bool narrowing: false
     function search() {
+        // What narrowed this folder becomes the search, looking deeper.
+        const narrowed = backend.folder.narrow
+        narrowing = false
+        if (narrowed.length > 0) {
+            const q = narrowed.trim()
+            if (q.length > 0) {
+                searchField.text = narrowed
+                backend.folder.query = q
+                searchField.forceActiveFocus()
+                searchField.cursorPosition = searchField.text.length
+                return
+            }
+            backend.folder.narrow = ""
+            searchField.text = ""
+        }
         searchField.forceActiveFocus()
         searchField.selectAll()
+    }
+    // Letters and digits typed over the folder narrow it to the items whose
+    // names contain them, from the first key, and the typing goes on in the
+    // field. With a search up, they go on its query instead.
+    function narrowBy(text) {
+        if (backend.folder.query.length > 0 || searchDelay.running) {
+            searchField.text += text
+            searchDelay.restart()
+        } else {
+            narrowing = true
+            searchField.text = backend.folder.narrow + text
+            backend.folder.narrow = searchField.text
+        }
+        searchField.forceActiveFocus()
+        searchField.cursorPosition = searchField.text.length
     }
     function endSearch() {
         searchDelay.stop()
         searchField.text = ""
         backend.folder.query = ""
+        backend.folder.narrow = ""
+        narrowing = false
         editDone()
     }
     Timer {
@@ -52,7 +87,27 @@ Rectangle {
     // Going to another folder ends the search there.
     Connections {
         target: backend.folder
-        function onQueryChanged() { if (backend.folder.query === "" && !searchField.activeFocus) searchField.text = "" }
+        function onQueryChanged() { if (backend.folder.query === "" && backend.folder.narrow === "" && !searchField.activeFocus) searchField.text = "" }
+        function onNarrowChanged() {
+            if (backend.folder.narrow === "" && !searchField.activeFocus) {
+                bar.narrowing = false
+                if (backend.folder.query === "")
+                    searchField.text = ""
+            }
+        }
+        // Going to another folder while typing (Alt+← and Alt+→ work from
+        // the field) ends the filter or a pending search there too: what was
+        // typed was for the folder left, and the keyboard goes back to the files.
+        function onPathChanged() {
+            const pendingSearch = searchDelay.running
+            searchDelay.stop()
+            if (!bar.narrowing && !pendingSearch)
+                return
+            bar.narrowing = false
+            searchField.text = ""
+            if (searchField.activeFocus)
+                bar.editDone()
+        }
     }
 
     // Transparent: the window draws one bar across the whole top, so the
@@ -123,21 +178,59 @@ Rectangle {
                 width: Math.min(implicitWidth, maxRoom)
                 visible: width >= 40
                 elide: Text.ElideRight
-                text: backend.path.startsWith("plugin:") ? qsTr("Search %1").arg(here) : qsTr("Search %1 and below").arg(here)
+                // Narrowing, like a plugin's view, looks no deeper than here.
+                text: bar.narrowing || backend.path.startsWith("plugin:") ? qsTr("Search %1").arg(here) : qsTr("Search %1 and below").arg(here)
                 color: theme.secondaryForeground
                 size: 12
             }
-            onTextEdited: searchDelay.restart()
+            // Narrowing needs nothing read, so it follows every key at once.
+            onTextEdited: {
+                if (bar.narrowing)
+                    backend.folder.narrow = text
+                else
+                    searchDelay.restart()
+            }
+            onActiveFocusChanged: if (!activeFocus && backend.folder.narrow === "") bar.narrowing = false
+            // No name holds a /, so typing one while narrowing searches
+            // every folder below for what's typed, as / does over the folder.
+            Keys.onPressed: (event) => {
+                if (bar.narrowing && event.text === "/") {
+                    if (backend.path !== "recent:")
+                        bar.search()
+                    event.accepted = true
+                }
+            }
+            // Narrowing, Enter opens the first match, as it would from the
+            // folder: into a folder (which ends the narrowing), or a file in
+            // its app. ↓ goes to the matches instead, to pick another.
+            function openFirst() {
+                if (backend.folder.narrow.trim().length === 0) {
+                    bar.endSearch()
+                    return
+                }
+                const first = backend.folder.count > 0 ? backend.folder.get(0).path : ""
+                if (!first)
+                    return
+                bar.editDone()
+                backend.open(first)
+            }
             // Enter or ↓ goes to the results, leaving the search up.
             function toResults() {
                 searchDelay.stop()
+                if (bar.narrowing) {
+                    if (backend.folder.narrow.trim().length === 0)
+                        bar.endSearch()
+                    else
+                        bar.editDone()
+                    return
+                }
                 backend.folder.query = text.trim()
                 if (backend.folder.query === "")
                     bar.endSearch()
                 else
                     bar.editDone()
             }
-            onAccepted: toResults()
+            onAccepted: bar.narrowing ? openFirst() : toResults()
             Keys.onDownPressed: toResults()
             Keys.onEscapePressed: bar.endSearch()
         }

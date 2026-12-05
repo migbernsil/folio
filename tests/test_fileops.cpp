@@ -1,5 +1,8 @@
 #include "test_helpers.h"
 
+#include <QDragLeaveEvent>
+#include <QWindow>
+
 #include <QClipboard>
 #include <QEventLoopLocker>
 #include <QMimeData>
@@ -276,6 +279,123 @@ private slots:
         QTRY_COMPARE(model.get(1).value("itemCount").toInt(), 0);
         QTRY_COMPARE(model.get(2).value("itemCount").toInt(), 2);
         QCOMPARE(model.get(0).value("itemCount").toInt(), -1);
+    }
+
+    void folderNarrowsToWhatsTyped()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("Beach photos/inside");
+        write(dir.filePath("beach.txt"), "x");
+        write(dir.filePath("notes.txt"), "x");
+        write(dir.filePath("Beach photos/beach2.jpg"), "x");
+
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.count(), 3);
+        const auto names = [&] {
+            QStringList out;
+            for (int i = 0; i < model.count(); ++i)
+                out << model.get(i).value("name").toString();
+            return out.join(", ");
+        };
+
+        // A folder opened in place closes: narrowing looks at the folder's own items only.
+        QVERIFY(model.expandable());
+        model.setExpanded(model.indexOf("Beach photos"), true);
+        QTRY_COMPARE(model.count(), 5);
+        model.selectAll();
+        QCOMPARE(model.selectedCount(), 5);
+
+        QSignalSpy narrowed(&model, &FolderModel::narrowChanged);
+        model.setNarrow("BEACH");
+        QCOMPARE(narrowed.count(), 1);
+        QCOMPARE(names(), QString("Beach photos, beach.txt"));
+        QVERIFY(!model.expandable());
+        // What's out of sight is let go of, so no file work reaches it.
+        QCOMPARE(model.selectedCount(), 2);
+
+        model.setNarrow("beach.");
+        QCOMPARE(names(), QString("beach.txt"));
+        model.setNarrow("nothing");
+        QCOMPARE(model.count(), 0);
+
+        // What's typed is only ever text a name has to contain: never a
+        // pattern, a path or a command.
+        write(dir.filePath("a*b [1] $(x).txt"), "x");
+        model.reload();
+        QVERIFY(loaded.wait(3000));
+        for (const QString &literal : {QStringLiteral("*"), QStringLiteral("[1]"), QStringLiteral("$(x)"),
+                                       QStringLiteral("a*b")}) {
+            model.setNarrow(literal);
+            QCOMPARE(names(), QString("a*b [1] $(x).txt"));
+        }
+        for (const QString &pattern : {QStringLiteral("a.b"), QStringLiteral("b*"), QStringLiteral(".*"),
+                                       QStringLiteral("../"), QStringLiteral("$(touch pwned)")}) {
+            model.setNarrow(pattern);
+            QCOMPARE(model.count(), 0);
+        }
+        QVERIFY(!QFileInfo::exists(dir.filePath("pwned")));
+        QVERIFY(!QFileInfo::exists("pwned"));
+        // As long as the field takes, and nothing matches.
+        model.setNarrow(QString(32767, QLatin1Char('a')));
+        QCOMPARE(model.count(), 0);
+        QFile::remove(dir.filePath("a*b [1] $(x).txt"));
+        model.setNarrow("");
+        model.reload();
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.count(), 3);
+
+        // A file arriving while narrowed shows if it matches, and nothing is read
+        // again just for narrowing.
+        model.setNarrow("beach");
+        write(dir.filePath("beach day.png"), "x");
+        model.reload();
+        QTRY_COMPARE(names(), QString("beach day.png, Beach photos, beach.txt"));
+
+        // No longer narrowed, everything is back, the folder counts included.
+        model.setNarrow("");
+        QCOMPARE(names(), QString("beach day.png, Beach photos, beach.txt, notes.txt"));
+        QTRY_COMPARE(model.get(model.indexOf("Beach photos")).value("itemCount").toInt(), 2);
+        QVERIFY(model.expandable());
+
+        // A search replaces the narrowing, and so does going elsewhere.
+        model.setNarrow("notes");
+        model.setQuery("beach");
+        QCOMPARE(model.narrow(), QString());
+        QVERIFY(loaded.wait(3000));
+        model.setNarrow("x");
+        QCOMPARE(model.narrow(), QString());
+        model.setQuery("");
+        QVERIFY(loaded.wait(3000));
+        model.setNarrow("notes");
+        model.setPath(dir.filePath("Beach photos"));
+        QCOMPARE(model.narrow(), QString());
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(names(), QString("beach2.jpg, inside"));
+
+        // Narrowing before an uncached folder finishes loading must not filter
+        // stale rows from the folder just left, and applies once the new one loads.
+        QVERIFY(QDir(dir.path()).mkpath("Beach photos/inside/nested"));
+        write(dir.filePath("Beach photos/inside/beta.txt"), "x");
+        model.setPath(dir.filePath("Beach photos/inside"));
+        model.setNarrow("b");
+        QCOMPARE(model.count(), 0);
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(names(), QString("beta.txt"));
+        model.setNarrow("");
+        QCOMPARE(names(), QString("beta.txt, nested"));
+    }
+
+    void narrowingStartsOnALetterOrADigit()
+    {
+        for (const QString &text : {QStringLiteral("a"), QStringLiteral("Z"), QStringLiteral("7"), QStringLiteral("ç"),
+                                    QStringLiteral("á"), QStringLiteral("中"), QStringLiteral("ب"), QStringLiteral("𝒜")})
+            QVERIFY2(FolderModel::startsNarrowing(text), qPrintable(text));
+        for (const QString &text : {QString(), QStringLiteral("/"), QStringLiteral("?"), QStringLiteral(" "),
+                                    QStringLiteral("-"), QStringLiteral("ab"), QStringLiteral("\t")})
+            QVERIFY2(!FolderModel::startsNarrowing(text), qPrintable(text));
     }
 
     void folderModelLoadsInTheBackground()
@@ -835,6 +955,292 @@ private slots:
         QCOMPARE(failed.last().first().toString(), QString("Try again once the work under way is done."));
         QCOMPARE(mode(script), 0644u);
         QTRY_VERIFY(ops.busy().isEmpty());
+    }
+
+    // Ctrl and Shift choose what a drop does, and the window says which
+    // while files are held over a folder.
+    void dropsCopyOrMoveByTheKeysHeld()
+    {
+        QCOMPARE(FileOps::dropMode(Qt::NoModifier), FileOps::Drop);
+        QCOMPARE(FileOps::dropMode(Qt::ControlModifier), FileOps::Copy);
+        QCOMPARE(FileOps::dropMode(Qt::ShiftModifier), FileOps::Move);
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/home/me/Pictures"), QString("Copy to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Moves, "/home/me/Pictures"), QString("Move to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::MovesSomeCopiesOthers, "/home/me/Pictures"),
+                 QString("Move some and copy others to Pictures"));
+        // Trailing slashes still show the folder's own name, not the whole path.
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/home/me/Pictures/"), QString("Copy to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Moves, "/home/me/Pictures///"), QString("Move to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/"), QString("Copy to /"));
+
+        // Held over a folder on the same drive with no key down, a drop
+        // would move; the hint goes when the drag leaves.
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("into"));
+        QFile file(dir.filePath("a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+        // What a drop does is worked out over every file, not the first:
+        // Ctrl copies them all and Shift moves them all, whatever their
+        // drives, and with neither, files of this drive are moved.
+        const QStringList here{dir.filePath("a.txt"), dir.filePath("into")};
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Drop), FileOps::Moves);
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Copy), FileOps::Copies);
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Move), FileOps::Moves);
+        // One from another drive beside one from this: some of each.
+        if (!FileOps::sameDrive("/proc/version", dir.path())) {
+            QCOMPARE(FileOps::dropAction({dir.filePath("a.txt"), "/proc/version"}, dir.filePath("into"), FileOps::Drop),
+                     FileOps::MovesSomeCopiesOthers);
+            QCOMPARE(FileOps::dropAction({"/proc/version"}, dir.filePath("into"), FileOps::Drop), FileOps::Copies);
+        }
+
+        FileOps ops;
+        QSignalSpy hinted(&ops, &FileOps::dropHintChanged);
+        ops.hoverDrop({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        ops.leaveDrop(dir.filePath("elsewhere"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        ops.leaveDrop(dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString());
+        QCOMPARE(hinted.count(), 2);
+
+        // An item-level DragLeave (moving between DropAreas in the same window)
+        // must not wipe out the new target's hint; a window-level DragLeave
+        // (cancelled, or carried out of the window) ends it.
+        ops.hoverDrop({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        QObject item;
+        QDragLeaveEvent itemLeave;
+        QGuiApplication::sendEvent(&item, &itemLeave);
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        QWindow window;
+        QDragLeaveEvent leave;
+        QGuiApplication::sendEvent(&window, &leave);
+        QCOMPARE(ops.dropHint(), QString());
+
+        // Refused while other work is under way: dropInto must return
+        // IgnoreAction (never MoveAction) so a drag source never deletes
+        // files that were not taken.
+        QSignalSpy failed(&ops, &FileOps::failed);
+        ops.trash({dir.filePath("gone.txt")});
+        QVERIFY(!ops.busy().isEmpty());
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into")),
+                 int(Qt::IgnoreAction));
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(failed.last().first().toString(), QString("Try again once the work under way is done."));
+        QVERIFY(QFileInfo::exists(dir.filePath("a.txt")));
+        QVERIFY(!QFileInfo::exists(dir.filePath("into/a.txt")));
+        QTRY_VERIFY(ops.busy().isEmpty());
+
+        // Dropping onto itself is also refused with IgnoreAction.
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("into"))}, dir.filePath("into")),
+                 int(Qt::IgnoreAction));
+
+        // Idle, a same-drive drop with no key held returns MoveAction and moves the file.
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into")),
+                 int(Qt::MoveAction));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(!QFileInfo::exists(dir.filePath("a.txt")));
+        QVERIFY(QFileInfo::exists(dir.filePath("into/a.txt")));
+    }
+
+    // A folder shown is counted again when asked, as it is once file
+    // work finishes: what's put in it isn't a change to the folder that
+    // lists it, so nothing else says its count is out of date.
+    void foldersShownAreCountedAgain()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("one"));
+        QVERIFY(QDir(dir.path()).mkdir("two"));
+        FolderModel model;
+        model.setPath(dir.path());
+        QTRY_COMPARE(model.rowCount(), 2);
+        const auto count = [&](const QString &name) { return model.get(model.indexOf(name)).value("itemCount").toInt(); };
+        QTRY_COMPARE(count("one"), 0);
+        QTRY_COMPARE(count("two"), 0);
+
+        QFile file(dir.filePath("one/a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+        model.recount();
+        QTRY_COMPARE(count("one"), 1);
+        QCOMPARE(count("two"), 0);
+
+        // Asked for while a count is still under way, the newer recount
+        // overtakes it rather than racing it: the count that ends up shown is
+        // the one taken last, not an older one handed in late.
+        QFile second(dir.filePath("two/b.txt"));
+        QVERIFY(second.open(QIODevice::WriteOnly));
+        second.close();
+        model.recount();
+        QFile third(dir.filePath("two/c.txt"));
+        QVERIFY(third.open(QIODevice::WriteOnly));
+        third.close();
+        model.recount();
+        QTRY_COMPARE(count("two"), 2);
+        QTest::qWait(100);
+        QCOMPARE(count("two"), 2);
+        QCOMPARE(count("one"), 1);
+    }
+
+    // Recounting while another folder is loading must not count the old
+    // folder's entries or cache them under the new folder's key, and
+    // navigating away must cancel any recount still in flight.
+    void recountWhileLoadingDoesNotCorruptCacheOrLeakStaleCounts()
+    {
+        QTemporaryDir dirA, dirB, dirC, dirD;
+        QVERIFY(QDir(dirA.path()).mkdir("fromA"));
+        QVERIFY(QDir(dirB.path()).mkdir("fromB"));
+        write(dirB.filePath("fromB/b.txt"), "b");
+        QVERIFY(QDir(dirC.path()).mkdir("fromC"));
+        write(dirC.filePath("fromC/c1.txt"), "1");
+        write(dirC.filePath("fromC/c2.txt"), "2");
+
+        FolderModel model;
+        const auto count = [&](const QString &name) { return model.get(model.indexOf(name)).value("itemCount").toInt(); };
+        model.setPath(dirA.path());
+        QTRY_VERIFY(!model.loading() && model.rowCount() == 1);
+        QTRY_COMPARE(count("fromA"), 0);
+
+        // Mutate dirA/fromA so a stray recount would visibly change its count.
+        write(dirA.filePath("fromA/extra.txt"), "extra");
+
+        // Hold the listing pool so dirB stays loading while folder counts on
+        // the global pool could run freely.
+        QThreadPool *listings = &FolderModel::listingPool();
+        listings->waitForDone();
+        std::atomic<bool> holdListings = true;
+        std::atomic<int> listingsHeld = 0;
+        const int listingThreads = listings->maxThreadCount();
+        for (int i = 0; i < listingThreads; ++i) {
+            listings->start([&] {
+                ++listingsHeld;
+                while (holdListings)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        const auto releaseListings = qScopeGuard([&] {
+            holdListings = false;
+            listings->waitForDone();
+        });
+        QTRY_COMPARE(listingsHeld.load(), listingThreads);
+
+        QSignalSpy dataChanged(&model, &QAbstractItemModel::dataChanged);
+        model.setPath(dirB.path());
+        QVERIFY(model.loading());
+        model.recount();
+        QThreadPool::globalInstance()->waitForDone();
+        QCoreApplication::processEvents();
+        QCOMPARE(dataChanged.count(), 0);
+        if (const int row = model.indexOf("fromA"); row >= 0)
+            QCOMPARE(model.get(row).value("itemCount").toInt(), 0);
+
+        // dirB must not have been cached with dirA's entries.
+        {
+            FolderModel probe;
+            probe.setPath(dirB.path());
+            QCOMPARE(probe.rowCount(), 0);
+            probe.setPath(QString());
+        }
+
+        holdListings = false;
+        listings->waitForDone();
+        QTRY_VERIFY(!model.loading() && model.indexOf("fromB") == 0);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromA"), -1);
+        QTRY_COMPARE(count("fromB"), 1);
+
+        // Hold the global pool so a recount on dirB stays queued while we
+        // navigate to dirC; navigating away must cancel the stale recount.
+        QThreadPool *global = QThreadPool::globalInstance();
+        global->waitForDone();
+        std::atomic<bool> holdCounts = true;
+        std::atomic<int> countsHeld = 0;
+        const int globalThreads = global->maxThreadCount();
+        for (int i = 0; i < globalThreads; ++i) {
+            global->start([&] {
+                ++countsHeld;
+                while (holdCounts)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        const auto releaseCounts = qScopeGuard([&] {
+            holdCounts = false;
+            global->waitForDone();
+        });
+        QTRY_COMPARE(countsHeld.load(), globalThreads);
+
+        write(dirB.filePath("fromB/b2.txt"), "b2");
+        model.recount();
+        model.setPath(dirC.path());
+        QTRY_VERIFY(!model.loading() && model.indexOf("fromC") == 0);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromB"), -1);
+
+        holdCounts = false;
+        global->waitForDone();
+        QTRY_COMPARE(count("fromC"), 2);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.indexOf("fromB"), -1);
+
+        // Recounting during a same-folder reload (whose listing is unchanged)
+        // defers the recount until the listing lands instead of dropping it.
+        write(dirC.filePath("fromC/c3.txt"), "3");
+        listings->waitForDone();
+        holdListings = true;
+        listingsHeld = 0;
+        for (int i = 0; i < listingThreads; ++i) {
+            listings->start([&] {
+                ++listingsHeld;
+                while (holdListings)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        QTRY_COMPARE(listingsHeld.load(), listingThreads);
+
+        model.reload();
+        QVERIFY(model.loading());
+        model.recount();
+        global->waitForDone();
+        QCoreApplication::processEvents();
+        QCOMPARE(count("fromC"), 2);
+
+        holdListings = false;
+        listings->waitForDone();
+        QTRY_VERIFY(!model.loading());
+        QTRY_COMPARE(count("fromC"), 3);
+
+        // Expanding a folder with uncounted subfolders while a full recount is
+        // in flight carries the full recount forward instead of losing it.
+        QVERIFY(QDir(dirD.path()).mkpath("alpha/inner"));
+        write(dirD.filePath("alpha/inner/a.txt"), "a");
+        QVERIFY(QDir(dirD.path()).mkdir("beta"));
+        model.setPath(dirD.path());
+        QTRY_VERIFY(!model.loading() && model.rowCount() == 2);
+        QTRY_COMPARE(count("alpha"), 1);
+        QTRY_COMPARE(count("beta"), 0);
+
+        write(dirD.filePath("beta/b.txt"), "b");
+        global->waitForDone();
+        holdCounts = true;
+        countsHeld = 0;
+        for (int i = 0; i < globalThreads; ++i) {
+            global->start([&] {
+                ++countsHeld;
+                while (holdCounts)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        }
+        QTRY_COMPARE(countsHeld.load(), globalThreads);
+
+        model.recount();
+        model.setExpanded(model.indexOf("alpha"), true);
+        QTRY_COMPARE(model.rowCount(), 3);
+
+        holdCounts = false;
+        global->waitForDone();
+        QTRY_COMPARE(count("beta"), 1);
+        QTRY_COMPARE(model.get(model.indexOfPath(dirD.filePath("alpha/inner"))).value("itemCount").toInt(), 1);
     }
 
     void fileOpsDeleteForeverOutsideTheTrash()

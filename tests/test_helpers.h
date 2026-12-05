@@ -500,6 +500,18 @@ private:
 
 // Opens a full Main.qml window in single-pane or split-pane mode (when
 // `minRightWidth > 0`) with isolated support directories and clean teardown.
+// Types `text` into `window` a key at a time, each with its text, as a
+// keyboard does: QTest's keyClicks is only for widgets.
+inline void typeText(QWindow *window, const QString &text)
+{
+    for (const QChar c : text) {
+        const Qt::KeyboardModifiers modifiers = c.isUpper() ? Qt::ShiftModifier : Qt::NoModifier;
+        const QChar upper = c.toUpper();
+        const Qt::Key key = upper.unicode() < 0x80 ? Qt::Key(upper.unicode()) : Qt::Key_unknown;
+        QTest::sendKeyEvent(QTest::Click, window, key, QString(c), modifiers);
+    }
+}
+
 struct FolioWindowFixture {
     QTemporaryDir config;
     Translator translator;

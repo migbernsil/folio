@@ -81,6 +81,9 @@ public:
     // previous or next file when the preview runs on its own.
     Q_INVOKABLE void stepRow(int direction);
     Q_INVOKABLE void open();
+    // Consumes the matching Ctrl+C key release on the preview window when a
+    // PdfSelection is focused, so Qt's release handler does not clobber the clipboard.
+    Q_INVOKABLE void suppressCopyRelease(QObject *window);
 
     // Which view shows a type: image, animated, thumbnail, video, audio,
     // pdf, markdown, text, archive, folder or other.
