@@ -5112,6 +5112,29 @@ private slots:
             QTRY_COMPARE(f.backend->path(), dir.path());
             QTRY_COMPARE(m->count(), 4);
 
+            // Going to another folder while typing (Alt+← works from the
+            // field, back into Projects here) ends the filter: nothing typed for this folder is left
+            // to filter the next one.
+            typeText(f.window, QStringLiteral("pl"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pl"));
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            QTest::keyClick(f.window, Qt::Key_Left, Qt::AltModifier);
+            QTRY_COMPARE(f.backend->path(), dir.filePath("Projects"));
+            QCOMPARE(m->narrow(), QString());
+            QVERIFY(!pathBar->property("narrowing").toBool());
+            QTRY_VERIFY(!pathBar->property("searching").toBool());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTRY_COMPARE(m->count(), 1);
+            typeText(f.window, QStringLiteral("b"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("b"));
+            QCOMPARE(m->count(), 1);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTest::keyClick(f.window, Qt::Key_Backspace);
+            QTRY_COMPARE(f.backend->path(), dir.path());
+            QTRY_COMPARE(m->count(), 4);
+
             // Q is a letter too: it narrows, and the window stays open.
             QMetaObject::invokeMethod(f.pane, "focusView");
             QTRY_VERIFY(f.pane->property("keys").toBool());

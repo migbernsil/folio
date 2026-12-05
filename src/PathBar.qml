@@ -90,6 +90,17 @@ Rectangle {
                     searchField.text = ""
             }
         }
+        // Going to another folder while typing (Alt+← and Alt+→ work from
+        // the field) ends the filter there too: what was typed was for the
+        // folder left, and the keyboard goes back to the files.
+        function onPathChanged() {
+            if (!bar.narrowing)
+                return
+            bar.narrowing = false
+            searchField.text = ""
+            if (searchField.activeFocus)
+                bar.editDone()
+        }
     }
 
     // Transparent: the window draws one bar across the whole top, so the
