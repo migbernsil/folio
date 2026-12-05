@@ -17,8 +17,8 @@ FocusScope {
     readonly property var paneFileOps: fileOps
     property bool closable: false
     signal closeRequested()
-    // Each sort order, for the sidebar's button and its menu, and for S and
-    // Shift+S.
+    // Each sort order, for the sidebar's button and its menu, and for Alt+S
+    // and Alt+Shift+S.
     readonly property var sortOrders: [
         { mode: "name", label: qsTr("Name"), glyph: "sort-name", tip: qsTr("Sorted by name") },
         { mode: "kind", label: qsTr("Kind"), glyph: "sort-kind", tip: qsTr("Sorted by kind") },
@@ -226,7 +226,8 @@ FocusScope {
     Shortcut {
         sequence: "Escape"
         enabled: pane.keys && fileOps.busy.length === 0
-                 && (backend.message.length > 0 || backend.folder.selectedCount > 1 || backend.folder.query.length > 0)
+                 && (backend.message.length > 0 || backend.folder.selectedCount > 1
+                     || backend.folder.query.length > 0 || backend.folder.narrow.length > 0)
         onActivated: {
             if (backend.message.length > 0)
                 backend.dismissMessage()
@@ -264,9 +265,22 @@ FocusScope {
     Shortcut { sequences: ["Alt+Right", "Forward"]; enabled: pane.viewKeys; onActivated: backend.forward() }
     Shortcut { sequence: "Alt+Home"; enabled: pane.viewKeys; onActivated: backend.navigate(places.home) }
     Shortcut { sequence: "Ctrl+H"; enabled: pane.viewKeys; onActivated: backend.folder.showHidden = !backend.folder.showHidden }
-    // S steps through the sort orders, Shift+S back; Ctrl+S toggles folders first.
-    Shortcut { sequence: "S"; enabled: pane.keys; onActivated: pane.stepSort(1) }
-    Shortcut { sequence: "Shift+S"; enabled: pane.keys; onActivated: pane.stepSort(-1) }
+    // Alt+S steps through the sort orders, Alt+Shift+S back; Ctrl+S toggles
+    // folders first. With a modifier, so that S, like every letter, is typed
+    // to narrow the folder.
+    Shortcut { sequence: "Alt+S"; enabled: pane.keys; onActivated: pane.stepSort(1) }
+    Shortcut { sequence: "Alt+Shift+S"; enabled: pane.keys; onActivated: pane.stepSort(-1) }
+    // A letter or a digit typed over the files narrows the folder to the
+    // items whose names have what's typed (see PathBar.narrowBy). Whatever
+    // the view leaves (it takes the arrows and paging) comes up to here.
+    Keys.onPressed: (event) => {
+        if (!pane.keys || (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)))
+            return
+        if (backend.folder.startsNarrowing(event.text)) {
+            pathBar.narrowBy(event.text)
+            event.accepted = true
+        }
+    }
     Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: backend.setFoldersFirst(!backend.folder.foldersFirst) }
     Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
 
@@ -373,6 +387,15 @@ FocusScope {
 
     Connections {
         target: backend.folder
+        // Narrowed, the cursor goes to the first match, for Enter to open it;
+        // no longer narrowed, it stays on the item it was on.
+        function onNarrowChanged() {
+            if (!view.item || backend.folder.path !== pane.loadedPath)
+                return
+            pane.cursorLetGo = false
+            view.item.select(backend.folder.narrow.length > 0 ? -1 : backend.folder.indexOfPath(pane.lastPath), false)
+            pane.lastPath = backend.folder.get(view.item.currentIndex).path || ""
+        }
         // A folder arriving selects where we came from (or the first item);
         // the same folder re-read (a remembered listing refreshed, or files
         // changing on disk) keeps what was selected, and the cursor on its
@@ -644,7 +667,8 @@ FocusScope {
                 visible: pane.viewMode !== "columns" && backend.folder.count === 0
                       && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                 text: searching ? qsTr("Searching…")
-                    : backend.folder.query ? qsTr("Nothing matches “%1”").arg(backend.folder.query)
+                    : backend.folder.query || backend.folder.narrow
+                      ? qsTr("Nothing matches “%1”").arg(backend.folder.query || backend.folder.narrow)
                     : plugins.views[backend.path] && plugins.views[backend.path].empty
                       ? plugins.views[backend.path].empty : qsTr("This folder is empty")
                 color: theme.secondaryForeground

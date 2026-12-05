@@ -49,6 +49,7 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     connect(&m_staleClear, &QTimer::timeout, this, &FolderModel::clearEntries);
     connect(this, &FolderModel::pathChanged, this, &FolderModel::expandableChanged);
     connect(this, &FolderModel::queryChanged, this, &FolderModel::expandableChanged);
+    connect(this, &FolderModel::narrowChanged, this, &FolderModel::expandableChanged);
 }
 
 // Generations start at 1, so 0 stops any search or folder count still
@@ -92,7 +93,7 @@ void FolderModel::remember() {
     // The folder's own items: what's opened in place is closed on coming
     // back.
     auto *own = new QVector<Entry>;
-    for (const Entry &e : m_entries)
+    for (const Entry &e : m_narrow.isEmpty() ? m_entries : m_listed)
         if (e.depth == 0)
             own->push_back(e);
     recentListings().insert(cacheKey(), own);
@@ -116,7 +117,13 @@ bool FolderModel::sameListing(const QVector<Entry> &a, const QVector<Entry> &b) 
 
 void FolderModel::setEntries(const QVector<Entry> &entries) {
     beginResetModel();
-    m_entries = entries;
+    if (m_narrow.isEmpty()) {
+        m_entries = entries;
+        m_listed.clear();
+    } else {
+        m_listed = entries;
+        m_entries = narrowed(entries, m_narrow);
+    }
     m_pathIndexDirty = true;
     endResetModel();
     emit countChanged();
@@ -231,6 +238,12 @@ void FolderModel::setPath(const QString &path, const QString &sort, bool folders
 void FolderModel::setQuery(const QString &query) {
     if (query == m_query)
         return;
+    // A search lists matches of its own, from every folder below.
+    if (!query.isEmpty() && !m_narrow.isEmpty()) {
+        m_narrow.clear();
+        m_listed.clear();
+        emit narrowChanged();
+    }
     m_query = query;
     // Search results are a flat list.
     if (!m_query.isEmpty())
@@ -245,6 +258,50 @@ void FolderModel::setQuery(const QString &query) {
             setEntries(*cached);
     }
     reload();
+}
+
+bool FolderModel::startsNarrowing(const QString &text) {
+    if (text.isEmpty())
+        return false;
+    // One character, which outside the Basic Multilingual Plane is two
+    // UTF-16 units.
+    const QList<uint> chars = text.toUcs4();
+    return chars.size() == 1 && QChar::isLetterOrNumber(chars.first());
+}
+
+void FolderModel::setNarrow(const QString &narrow) {
+    if (narrow == m_narrow)
+        return;
+    // A search's matches aren't narrowed: its query is typed instead.
+    if (!narrow.isEmpty() && !m_query.isEmpty())
+        return;
+    if (m_narrow.isEmpty()) {
+        // Narrowing starts from the folder as it's shown, its folder counts
+        // included; folders opened in place close, as for a search.
+        m_listed.clear();
+        for (const Entry &e : std::as_const(m_entries))
+            if (e.depth == 0)
+                m_listed.push_back(e);
+        forgetExpanded();
+    }
+    m_narrow = narrow;
+    beginResetModel();
+    if (m_narrow.isEmpty()) {
+        m_entries = std::move(m_listed);
+        m_listed.clear();
+    } else {
+        m_entries = narrowed(m_listed, m_narrow);
+    }
+    m_pathIndexDirty = true;
+    endResetModel();
+    emit countChanged();
+    emit narrowChanged();
+    // What's no longer shown is no longer selected, so nothing out of sight
+    // is copied, moved or deleted.
+    pruneSelection();
+    // Folders counted while out of sight are counted again.
+    if (m_narrow.isEmpty())
+        countFolders(m_generation);
 }
 
 void FolderModel::setItems(const QVariantList &items) {
@@ -277,7 +334,13 @@ void FolderModel::setPath(const QString &path) {
     m_path = clean;
     m_expanded.clear();
     m_open.clear();
+    // Narrowing is of one folder's items; going elsewhere ends it.
+    const bool narrowed = !m_narrow.isEmpty();
+    m_narrow.clear();
+    m_listed.clear();
     emit pathChanged();
+    if (narrowed)
+        emit narrowChanged();
     // A search is of one folder; going elsewhere ends it.
     if (!m_parsing && !m_query.isEmpty()) {
         m_query.clear();
@@ -983,6 +1046,15 @@ struct SearchFilter {
     }
 };
 
+QVector<FolderModel::Entry> FolderModel::narrowed(const QVector<Entry> &entries, const QString &narrow) {
+    const SearchFilter wanted(narrow);
+    QVector<Entry> rows;
+    for (const Entry &e : entries)
+        if (e.depth == 0 && wanted.matchesName(e.name, e.isDir))
+            rows.push_back(e);
+    return rows;
+}
+
 QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QString &query, bool showHidden,
                                                 const QString &sort, const std::function<bool()> &stop,
                                                 int limit, const QLocale &locale, const QStringList &filter,
@@ -1406,7 +1478,8 @@ void FolderModel::reload() {
         const QVector<Entry> entries = m_open.isEmpty() ? listed : flatten(listed, m_open);
         // Unchanged (the usual case after showing a remembered listing):
         // leave the items alone, and only fill in folder counts still missing.
-        const bool same = error == m_error && !m_entries.isEmpty() && sameListing(m_entries, entries);
+        const QVector<Entry> &shown = m_narrow.isEmpty() ? m_entries : m_listed;
+        const bool same = error == m_error && !shown.isEmpty() && sameListing(shown, entries);
         if (!same)
             setEntries(entries);
         pruneSelection();
@@ -1768,7 +1841,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
 }
 
 bool FolderModel::expandable() const {
-    return !m_path.isEmpty() && !isView(m_path) && !isTrash(m_path) && m_query.isEmpty();
+    return !m_path.isEmpty() && !isView(m_path) && !isTrash(m_path) && m_query.isEmpty() && m_narrow.isEmpty();
 }
 
 QVector<FolderModel::Entry> FolderModel::flatten(const QVector<Entry> &entries, const QHash<QString, QVector<Entry>> &open, int depth) {

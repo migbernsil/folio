@@ -74,7 +74,6 @@
   "Choose": "Choose",
   "Close": "Close",
   "Close the right pane": "Close the right pane",
-  "Close the window": "Close the window",
   "Close this pane": "Close this pane",
   "Columns, list or grid": "Columns, list or grid",
   "Compress": "Compress",
@@ -407,6 +406,7 @@
   "Show as list": "Show as list",
   "Show hidden files": "Show hidden files",
   "Show in Home": "Show in Home",
+  "Show only what matches, as you type": "Show only what matches, as you type",
   "Show these shortcuts": "Show these shortcuts",
   "Sidebar, panes and details": "Sidebar, panes and details",
   "Sign in": "Sign in",
@@ -504,6 +504,7 @@
   "incorrect password": "incorrect password",
   "invalid file format": "invalid file format",
   "right-click": "right-click",
+  "type a name": "type a name",
   "unknown error": "unknown error",
   "unsupported security scheme": "unsupported security scheme",
   "“%1” already exists in %2.": "“%1” already exists in %2."
