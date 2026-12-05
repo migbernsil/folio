@@ -677,7 +677,11 @@ FocusScope {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 24
-                width: sortSaidRow.implicitWidth + 32
+                // Never wider than the files: in a narrow pane (a split, or
+                // large text) the words wrap rather than spill over the
+                // sidebar or the pane beside.
+                readonly property real room: Math.max(0, parent.width - 24)
+                width: Math.min(sortSaidRow.implicitWidth + 32, room)
                 height: sortSaidRow.implicitHeight + 18
                 radius: Math.min(height / 2, theme.radius > 0 ? height / 2 : 0)
                 color: theme.background
@@ -690,12 +694,16 @@ FocusScope {
                     anchors.centerIn: parent
                     spacing: 10
                     Glyph {
+                        id: sortSaidGlyph
                         anchors.verticalCenter: parent.verticalCenter
                         name: sortSaid.glyph
                         color: theme.accent
                     }
                     FolioText {
+                        objectName: "sortSaidText"
                         anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, Math.max(0, sortSaid.room - 32 - sortSaidGlyph.width - sortSaidRow.spacing))
+                        wrapMode: Text.Wrap
                         text: sortSaid.text
                         color: theme.brightForeground
                         size: 14

@@ -5038,6 +5038,34 @@ private slots:
         QTRY_VERIFY(f.pane->property("fileKeys").toBool());
     }
 
+    void sortSaidStaysInsideANarrowPane()
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("a.txt"), "x");
+        write(dir.filePath("b.txt"), "xx");
+        // Split at the window's narrowest: each pane is as narrow as Files makes one.
+        FolioWindowFixture f(dir.path(), dir.path(), QStringLiteral("list"), QSize(720, 640), 2, 1);
+        QVERIFY(f.ready);
+        auto *said = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
+        auto *words = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaidText"));
+        QVERIFY(said && words);
+        // Words longer than the pane is wide, as the sort orders' are at twice
+        // the text size or in a long language: they wrap, and nothing reaches
+        // past the files.
+        QMetaObject::invokeMethod(said, "say", Q_ARG(QVariant, QStringLiteral("sort-size")),
+                                  Q_ARG(QVariant, QStringLiteral("Biggest first, then the next biggest, and so on down to the smallest")));
+        QTRY_VERIFY(said->isVisible());
+        const qreal room = said->parentItem()->width();
+        QVERIFY(room > 0);
+        // Laid out at the next frame: the words wrapped, the box as tall as them.
+        QTRY_VERIFY(words->width() > 0 && words->width() < words->property("implicitWidth").toReal());
+        QTRY_VERIFY(said->height() > words->height());
+        QVERIFY(said->width() > words->width());
+        QVERIFY(said->width() <= room - 24 + 0.5);
+        QVERIFY(said->x() >= 0);
+        QVERIFY(said->x() + said->width() <= room + 0.5);
+    }
+
     void viewButtonsSortMenuAndKeyboardOrdering()
     {
         QTemporaryDir dir;
