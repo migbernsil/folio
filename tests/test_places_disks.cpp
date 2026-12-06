@@ -4025,18 +4025,45 @@ private slots:
         QCOMPARE(dialog->property("kind").toString(), QString("smb"));
         QTRY_VERIFY(field("server")->hasActiveFocus());
         QCOMPARE(field("connect")->property("text").toString(), QString("Connect"));
-        // The kinds side by side, within the fields' width.
+        // The kinds within the fields' width: side by side and stretched
+        // alike to it when they fit in the font in use, otherwise as wide
+        // as they need, the rest on the next line.
         {
             QQuickItem *server = field("server");
+            auto *row = dialog->findChild<QQuickItem *>("kindRow");
+            QVERIFY(row);
             const qreal right = server->mapToScene(QPointF(server->width(), 0)).x();
-            qreal y = -1;
+            const qreal spacing = row->property("spacing").toReal();
+            QList<QQuickItem *> buttons;
+            qreal needed = 0;
             for (const char *kind : {"kind-smb", "kind-nfs", "kind-sftp", "kind-dav", "kind-ftp"}) {
                 QQuickItem *button = findVisibleItem(dialog, [&](QQuickItem *item) { return item->objectName() == kind; });
                 QVERIFY(button);
+                needed += button->implicitWidth() + (buttons.isEmpty() ? 0 : spacing);
+                buttons << button;
+            }
+            // The Flow places them again on the next frame, once they've
+            // been stretched.
+            const auto placed = [&] {
+                for (qsizetype i = 1; i < buttons.size(); ++i) {
+                    const QQuickItem *before = buttons.at(i - 1), *button = buttons.at(i);
+                    if (button->y() == before->y() && !qFuzzyCompare(button->x(), before->x() + before->width() + spacing))
+                        return false;
+                }
+                return true;
+            };
+            QTRY_VERIFY(placed());
+            for (QQuickItem *button : buttons)
                 QVERIFY(button->mapToScene(QPointF(button->width(), 0)).x() <= right + 0.5);
-                if (y >= 0)
-                    QCOMPARE(button->y(), y);
-                y = button->y();
+            if (needed <= row->width()) {
+                for (QQuickItem *button : buttons)
+                    QCOMPARE(button->y(), buttons.first()->y());
+                // Stretched to within a pixel a button of the field's end.
+                QVERIFY(buttons.last()->mapToScene(QPointF(buttons.last()->width(), 0)).x() >= right - buttons.size());
+            } else {
+                QVERIFY(buttons.last()->y() > buttons.first()->y());
+                for (QQuickItem *button : buttons)
+                    QCOMPARE(button->width(), button->implicitWidth());
             }
         }
         // Server, user, folder, name, top to bottom, each with a glyph

@@ -120,6 +120,7 @@ FolioDialog {
     // otherwise as wide as they need, the rest on the next line.
     Flow {
         id: kindRow
+        objectName: "kindRow"
         Layout.fillWidth: true
         spacing: 6
         readonly property var needed: {
