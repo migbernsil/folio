@@ -7,6 +7,10 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QImageReader>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QTimer>
@@ -235,9 +239,10 @@ QString Previewer::markdownOpening(const QString &text, int cells) {
     return text;
 }
 
-void Previewer::start(const QString &path, bool showHidden, const QString &sort) {
+void Previewer::start(const QString &path, bool showHidden, const QString &sort, bool foldersFirst) {
     m_showHidden = showHidden;
     m_sort = sort;
+    m_foldersFirst = foldersFirst;
     show(path);
 }
 
@@ -264,6 +269,7 @@ void Previewer::relist() {
     const QString folder = QFileInfo(m_entries.at(m_index).path).absolutePath();
     const bool showHidden = m_showHidden;
     const QString sort = m_sort;
+    const bool foldersFirst = m_foldersFirst;
     const QLocale locale;
     const auto latest = m_listing;
     auto *watcher = new QFutureWatcher<QVector<FolderModel::Entry>>(this);
@@ -291,8 +297,8 @@ void Previewer::relist() {
             emit listed();
         }
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, locale, latest, generation] {
-        return FolderModel::list(folder, showHidden, sort, nullptr, [&] { return *latest != generation; }, locale);
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, foldersFirst, locale, latest, generation] {
+        return FolderModel::list(folder, showHidden, sort, nullptr, [&] { return *latest != generation; }, locale, foldersFirst);
     }));
 }
 
@@ -384,10 +390,17 @@ void Previewer::stepped() {
 }
 
 void Previewer::receive(const QString &line) {
-    if (line == "stepped")
+    if (line == "stepped") {
         stepped();
-    else if (!line.isEmpty())
+    } else if (line == "folders-first 1" || line == "folders-first 0") {
+        const bool foldersFirst = line.endsWith('1');
+        if (foldersFirst != m_foldersFirst) {
+            m_foldersFirst = foldersFirst;
+            relist();
+        }
+    } else if (!line.isEmpty()) {
         show(line);
+    }
 }
 
 void Previewer::report(const QString &line) {
@@ -407,6 +420,46 @@ void Previewer::open() {
         qWarning("%s", qPrintable(problem));
     else
         emit opened();
+}
+
+namespace {
+class CopyReleaseGuard : public QObject {
+public:
+    explicit CopyReleaseGuard(QQuickWindow *window) : QObject(window), m_window(window) {
+        setObjectName("folioCopyReleaseGuard");
+        m_window->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (watched != m_window)
+            return false;
+        const auto finish = [&] {
+            setObjectName({});
+            m_window->removeEventFilter(this);
+            deleteLater();
+        };
+        if (event->type() == QEvent::KeyRelease) {
+            if (static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy)) {
+                auto *focused = m_window->activeFocusItem();
+                finish();
+                return focused && focused->metaObject()->indexOfMethod("copyToClipboard()") >= 0;
+            }
+        } else if (event->type() == QEvent::WindowDeactivate) {
+            finish();
+        }
+        return false;
+    }
+
+private:
+    QQuickWindow *m_window;
+};
+} // namespace
+
+void Previewer::suppressCopyRelease(QObject *window) {
+    auto *quickWindow = qobject_cast<QQuickWindow *>(window);
+    if (quickWindow && !quickWindow->findChild<QObject *>("folioCopyReleaseGuard", Qt::FindDirectChildrenOnly))
+        new CopyReleaseGuard(quickWindow);
 }
 
 void Previewer::setIndex(int index, bool report) {

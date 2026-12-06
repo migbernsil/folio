@@ -48,7 +48,7 @@ public:
 
     // Shows the file right away, then lists its folder in the background so
     // the arrow keys can step to its neighbours.
-    void start(const QString &path, bool showHidden, const QString &sort);
+    void start(const QString &path, bool showHidden, const QString &sort, bool foldersFirst = false);
     // Reads paths from stdin and reports steps on stdout; the tests leave
     // stdin and stdout alone and talk through receive() and reported().
     void connectToFolio(bool overStdio = true);
@@ -81,6 +81,9 @@ public:
     // previous or next file when the preview runs on its own.
     Q_INVOKABLE void stepRow(int direction);
     Q_INVOKABLE void open();
+    // Consumes the matching Ctrl+C key release on the preview window when a
+    // PdfSelection is focused, so Qt's release handler does not clobber the clipboard.
+    Q_INVOKABLE void suppressCopyRelease(QObject *window);
 
     // Which view shows a type: image, animated, thumbnail, video, audio,
     // pdf, markdown, text, archive, folder or other.
@@ -132,6 +135,7 @@ private:
     bool m_readingText = false;
     bool m_showHidden = false;
     QString m_sort = "name";
+    bool m_foldersFirst = false;
     quint64 m_generation = 0;
     // Stops an overtaken or orphaned folder listing early.
     std::shared_ptr<std::atomic<quint64>> m_listing = std::make_shared<std::atomic<quint64>>(0);

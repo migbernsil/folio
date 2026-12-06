@@ -1,15 +1,15 @@
 import QtQuick
 
-// The right-click menu. On an item: Open, Open With (each app that can),
-// Preview, Rename, Duplicate, Copy, Cut, Paste Into, Copy Path, Compress,
-// Extract (for archives), Make Executable (for one's own files), Burn (for
-// disk images), plugins' own actions for it, Share (whatever plugins offer
-// for it), Pin, Terminal, Properties, Trash. On empty space: Undo, Paste,
-// New Folder, Copy Path, Terminal, the folder's Properties, hidden files.
-// In the trash: Restore, Empty Trash and Delete…, without the entries that
-// change files or plugins' actions. On a plugin's item: Open, and nothing
-// for files. Entries show their keys, so the menu also teaches the
-// shortcuts.
+// The right-click menu. On an item: Open, Open With (each app that can, and
+// any other that takes a file or a folder), Preview, Rename, Duplicate,
+// Copy, Cut, Paste Into, Copy Path, Compress, Extract (for archives), Make
+// Executable (for one's own files), Burn (for disk images), plugins' own
+// actions for it, Share (whatever plugins offer for it), Pin, Terminal,
+// Properties, Trash. On empty space: Undo, Paste, New Folder, Copy Path,
+// Terminal, the folder's Properties, hidden files. In the trash: Restore,
+// Empty Trash and Delete…, without the entries that change files or
+// plugins' actions. On a plugin's item: Open, and nothing for files.
+// Entries show their keys, so the menu also teaches the shortcuts.
 FolioMenu {
     id: fileMenu
     trackShift: true
@@ -24,6 +24,9 @@ FolioMenu {
     signal deleteRequested(var paths)
     signal emptyTrashRequested()
     signal pinRequested(string path)
+    // A file, and its type (empty when the menu didn't read one), to open
+    // in an app other than those that say they can.
+    signal openWithRequested(string path, string mime)
     // A disk image, and the drive (from fileOps.burnTargets) to burn it to.
     signal burnRequested(string path, var drive)
     // What Properties shows: the items, or the folder shown.
@@ -47,9 +50,10 @@ FolioMenu {
     // Extract; a file chooser picks it instead, and a plugin opens its own.
     readonly property bool extractsOnOpen: forItem && forFiles && !forFolder && !chooser && fileOps.canExtract([target.path])
                                            && !fileOps.inTrash(target.path)
-    // Open With only when there's something besides what Open already does:
-    // for an archive, even its one app.
-    readonly property bool canOpenWith: apps.length > (extractsOnOpen ? 0 : 1)
+    // A file or a folder opens in any app that takes one: a folder too, so
+    // a project opens in an editor from here, and the dialog is there even
+    // when no app claims the type.
+    readonly property bool canOpenWith: forItem && forFiles && targetMime !== "inode/symlink"
     // A selected item in the folder being shown stands for the whole
     // selection, so Copy, Compress or Delete act on all of it. Computed as
     // the menu opens rather than on a binding to a stale item snapshot.
@@ -74,7 +78,7 @@ FolioMenu {
         targetMime = !forItem ? ""
                    : (backend.details.path === target.path && backend.details.mime)
                      || target.mime || (forFolder ? "inode/directory" : "application/octet-stream")
-        apps = forItem && forFiles ? fileOps.appsFor(target.path, targetMime) : []
+        apps = canOpenWith ? fileOps.appsFor(target.path, targetMime) : []
         forSelection = forItem && folder === backend.path && backend.folder.selectedCount > 1
                        && backend.folder.isSelected(backend.folder.indexOfPath(target.path))
         paths = !forItem ? [] : forSelection ? backend.folder.selectedPaths() : [target.path]
@@ -136,13 +140,22 @@ FolioMenu {
     FolioMenu {
         id: openWithMenu
         title: qsTr("Open With")
-        Repeater {
+        Instantiator {
             model: fileMenu.apps
-            FolioMenuItem {
+            delegate: FolioMenuItem {
                 required property var modelData
                 text: modelData.isDefault ? qsTr("%1 (default)").arg(modelData.name) : modelData.name
                 onTriggered: fileOps.openWith(fileMenu.target.path, modelData.id)
             }
+            onObjectAdded: (index, object) => openWithMenu.insertItem(index, object)
+            onObjectRemoved: (index, object) => openWithMenu.removeItem(object)
+        }
+        // The rest of what's installed, for a type an app doesn't claim but
+        // can still read, or one no app claims at all.
+        MenuLine { shown: fileMenu.apps.length > 0 }
+        FolioMenuItem {
+            text: qsTr("Other Application…")
+            onTriggered: fileMenu.openWithRequested(fileMenu.target.path, fileMenu.targetMime)
         }
     }
     FolioMenuItem {

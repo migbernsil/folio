@@ -259,6 +259,335 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(root->property("opened").toInt(), 1, 1500);
     }
 
+    // The folders up the path take dropped files, lighting up under them:
+    // the way out of a folder for something in it. They don't spring open,
+    // and the folder shown isn't one of them.
+    void pathBarFoldersTakeDrops()
+    {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("one/two"));
+        write(home.filePath("one/two/notes.txt"), "x");
+        write(home.filePath("one/two/more.txt"), "x");
+        Backend backend(home.path());
+        backend.navigate(home.filePath("one/two"));
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 700; height: 200; visible: true
+                PathBar { width: 700 }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/PathBarDropTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // Found through the items on screen: a Repeater's aren't its
+        // QObject children.
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> find = [&](QQuickItem *in, const QString &folder) {
+            if (in->objectName() == "crumbDrop" && in->property("folder").toString() == folder)
+                return in;
+            for (QQuickItem *child : in->childItems())
+                if (QQuickItem *found = find(child, folder))
+                    return found;
+            return static_cast<QQuickItem *>(nullptr);
+        };
+        const auto crumbAt = [&](const QString &folder) {
+            QQuickItem *item = find(window->contentItem(), folder);
+            return item ? item->mapToScene(QPointF(item->width() / 2, item->height() / 2)) : QPointF(-1, -1);
+        };
+        // The folder shown takes nothing: its crumb has no folder to drop into,
+        // and dragging over its coordinates is refused.
+        QCOMPARE(crumbAt(home.filePath("one/two")), QPointF(-1, -1));
+        QQuickItem *lastCrumb = find(window->contentItem(), QString());
+        QVERIFY(lastCrumb);
+        QCOMPARE(lastCrumb->parentItem()->property("text").toString(), QStringLiteral("two"));
+        const QPointF two = lastCrumb->mapToScene(QPointF(lastCrumb->width() / 2, lastCrumb->height() / 2));
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(home.filePath("one/two/notes.txt"))});
+        QDragEnterEvent enterLast(two, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enterLast);
+        QVERIFY(!enterLast.isAccepted());
+        QVERIFY(!lastCrumb->property("lit").toBool());
+        QVERIFY(fileOps.dropHint().isEmpty());
+
+        const QPointF one = crumbAt(home.filePath("one"));
+        QVERIFY(one.x() >= 0);
+
+        // Dropped on a folder up the path, a file lands in it (and shows the drop hint while held).
+        QDragEnterEvent enter(one, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enter);
+        QVERIFY(enter.isAccepted());
+        QCOMPARE(fileOps.dropHint(), QStringLiteral("Move to one"));
+        QDropEvent drop(one, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &drop);
+        QVERIFY(fileOps.dropHint().isEmpty());
+        QTRY_VERIFY(QFile::exists(home.filePath("one/notes.txt")));
+        QVERIFY(!QFile::exists(home.filePath("one/two/notes.txt")));
+        QTRY_VERIFY(fileOps.busy().isEmpty());
+
+        // Held over it, the folder lights up, and stays shut: past the
+        // second a folder in the view springs open after, it's still the
+        // folder below that's shown.
+        QQuickItem *crumb = find(window->contentItem(), home.filePath("one"));
+        QVERIFY(crumb);
+        QVERIFY(!crumb->property("lit").toBool());
+        QMimeData more;
+        more.setUrls({QUrl::fromLocalFile(home.filePath("one/two/more.txt"))});
+        QDragEnterEvent hold(one, Qt::CopyAction | Qt::LinkAction, &more, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &hold);
+        QVERIFY(hold.isAccepted());
+        QVERIFY(crumb->property("lit").toBool());
+        QCOMPARE(fileOps.dropHint(), QStringLiteral("Move to one"));
+        // Never asked to open, and never blinking on the way to it, for
+        // the whole of the second and more a folder in the view takes.
+        QSignalSpy opened(crumb, SIGNAL(opened()));
+        QSignalSpy blinked(crumb, SIGNAL(litChanged()));
+        QVERIFY(opened.isValid() && blinked.isValid());
+        QTest::qWait(1300);
+        QCOMPARE(opened.count(), 0);
+        QCOMPARE(blinked.count(), 0);
+        QCOMPARE(backend.path(), home.filePath("one/two"));
+        QVERIFY(crumb->property("lit").toBool());
+        QDragLeaveEvent leave;
+        QGuiApplication::sendEvent(window, &leave);
+        QVERIFY(!crumb->property("lit").toBool());
+        QVERIFY(fileOps.dropHint().isEmpty());
+
+        // The first crumb (~) also takes drops without its highlight clipping
+        // at the Flickable's edge, while keeping the text at its resting x.
+        QQuickItem *firstCrumb = find(window->contentItem(), home.path());
+        QVERIFY(firstCrumb);
+        QQuickItem *flick = findVisibleItem(window->contentItem(), [](QQuickItem *it) {
+            return it->inherits("QQuickFlickable");
+        });
+        QVERIFY(flick);
+        QVERIFY(firstCrumb->mapToItem(flick, QPointF(0, 0)).x() >= 0.0);
+        QCOMPARE(firstCrumb->parentItem()->mapToScene(QPointF(0, 0)).x(), 26.0);
+        const QPointF first = crumbAt(home.path());
+        QVERIFY(first.x() >= 0);
+        QDragEnterEvent enterFirst(first, Qt::CopyAction | Qt::LinkAction, &more, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enterFirst);
+        QVERIFY(enterFirst.isAccepted());
+        QVERIFY(firstCrumb->property("lit").toBool());
+        QDropEvent dropFirst(first, Qt::CopyAction | Qt::LinkAction, &more, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &dropFirst);
+        QTRY_VERIFY(QFile::exists(home.filePath("more.txt")));
+        QVERIFY(!QFile::exists(home.filePath("one/two/more.txt")));
+        QTRY_VERIFY(fileOps.busy().isEmpty());
+    }
+
+    void filesDropIntoAFolderSprungOpen_data()
+    {
+        QTest::addColumn<QString>("viewType");
+        QTest::addColumn<QString>("contents");
+        for (const QString &view : {QString("FolderGrid"), QString("FolderList"), QString("FolderColumns")}) {
+            const QString tag = view == "FolderGrid" ? "grid" : view == "FolderList" ? "list" : "columns";
+            QTest::newRow(qPrintable(tag + "-empty")) << view << QString("empty");
+            QTest::newRow(qPrintable(tag + "-same-count")) << view << QString("same-count");
+            QTest::newRow(qPrintable(tag + "-subfolder")) << view << QString("subfolder");
+        }
+    }
+
+    // Files held over a folder until it springs open, then let go of
+    // without moving on, land in it (or in a subfolder that appears under
+    // the pointer): the view that took the folder's place hears of the drag
+    // it never saw arrive, including when the item count does not change.
+    void filesDropIntoAFolderSprungOpen()
+    {
+        QFETCH(QString, viewType);
+        QFETCH(QString, contents);
+        QTemporaryDir home;
+        // Start two levels deep so column view scrolls the sprung-open column
+        // into the pointer's spot (with multiple ancestor ColumnDrops sharing
+        // the window's single HeldDrag event filter).
+        QDir(home.path()).mkpath("a/b/folder");
+        const QString startPath = home.filePath("a/b");
+        const QString folderPath = home.filePath("a/b/folder");
+        const QString notesPath = home.filePath("a/b/notes.txt");
+        write(notesPath, "x");
+        if (contents == "same-count") {
+            write(folderPath + "/a.txt", "a");
+            write(folderPath + "/b.txt", "b");
+        } else if (contents == "subfolder") {
+            QDir(folderPath).mkpath("aaa");
+            write(folderPath + "/zzz.txt", "z");
+        }
+        Backend backend(home.path());
+        backend.navigate(startPath);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        // The grid and the list lie over the pane's drop area for empty
+        // space, as in FolderPane; the columns have one of their own each.
+        component.setData(QString(R"(
+            import QtQuick
+            Window {
+                width: 640; height: 480; visible: true
+                %1 { id: folderView; anchors.fill: parent }
+                %2
+            }
+        )").arg(viewType, viewType == "FolderColumns" ? ""
+                : "FolderDrop { anchors.fill: parent; z: -1; folder: backend.path; items: folderView }").toUtf8(),
+                          QUrl::fromLocalFile(sourceFolder() + "/SpringDropTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // Over the folder's tile or row, wherever the view puts it.
+        const std::function<QQuickItem *(QQuickItem *)> find = [&](QQuickItem *in) {
+            if (in->isVisible() && in->property("isDir").toBool() && in->property("path").toString() == folderPath)
+                return in;
+            for (QQuickItem *child : in->childItems())
+                if (QQuickItem *found = find(child))
+                    return found;
+            return static_cast<QQuickItem *>(nullptr);
+        };
+        const std::function<QQuickItem *(QQuickItem *, const QString &, bool)> findDrop =
+            [&](QQuickItem *in, const QString &path, bool backdrop) {
+                if (in->isVisible() && in->isEnabled()
+                    && in->property("folder").toString() == path
+                    && in->property("containsDrag").isValid()
+                    && in->property("items").isValid() == backdrop)
+                    return in;
+                for (QQuickItem *child : in->childItems())
+                    if (QQuickItem *found = findDrop(child, path, backdrop))
+                        return found;
+                return static_cast<QQuickItem *>(nullptr);
+            };
+        QQuickItem *item = nullptr;
+        QTRY_VERIFY((item = find(window->contentItem())) != nullptr);
+        const QPointF at = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(notesPath)});
+        QDragEnterEvent enter(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enter);
+        QVERIFY(enter.isAccepted());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.path(), folderPath, 3000);
+        QTRY_VERIFY(!backend.folder()->loading());
+
+        QQuickItem *folderDrop = nullptr;
+        QTRY_VERIFY((folderDrop = findDrop(window->contentItem(), folderPath, true)) != nullptr);
+        if (contents == "subfolder") {
+            const QString subPath = folderPath + "/aaa";
+            QQuickItem *subDrop = nullptr;
+            QTRY_VERIFY((subDrop = findDrop(window->contentItem(), subPath, false)) != nullptr);
+            QTRY_VERIFY(subDrop->property("containsDrag").toBool());
+            QVERIFY(!folderDrop->property("containsDrag").toBool());
+
+            QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QGuiApplication::sendEvent(window, &drop);
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(subPath + "/notes.txt"), 3000);
+            QVERIFY(!QFile::exists(folderPath + "/notes.txt"));
+            QVERIFY(!QFile::exists(notesPath));
+        } else {
+            QTRY_VERIFY(folderDrop->property("containsDrag").toBool());
+
+            QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QGuiApplication::sendEvent(window, &drop);
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(folderPath + "/notes.txt"), 3000);
+            QVERIFY(!QFile::exists(notesPath));
+        }
+    }
+
+    // When column navigation shifts the active column left out from under a
+    // stationary pointer, leaving blank space to its right, the replayed drag
+    // move clears its stale grab instead of dropping into it from blank space.
+    void columnsNavigationClearsStaleDropTargetOverBlankSpace()
+    {
+        QTemporaryDir home;
+        QDir(home.path()).mkpath("a/b/c");
+        QDir(home.path()).mkpath("empty");
+        const QString deepPath = home.filePath("a/b/c");
+        const QString emptyPath = home.filePath("empty");
+        const QString notesPath = home.filePath("notes.txt");
+        write(notesPath, "x");
+        Backend backend(home.path());
+        backend.navigate(deepPath);
+        QTRY_VERIFY(!backend.folder()->loading());
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 640; height: 480; visible: true
+                FolderColumns { anchors.fill: parent }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SpringShiftTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> findBackdrop =
+            [&](QQuickItem *in, const QString &path) {
+                if (in->isVisible() && in->isEnabled()
+                    && in->property("folder").toString() == path
+                    && in->property("containsDrag").isValid()
+                    && in->property("items").isValid())
+                    return in;
+                for (QQuickItem *child : in->childItems())
+                    if (QQuickItem *found = findBackdrop(child, path))
+                        return found;
+                return static_cast<QQuickItem *>(nullptr);
+            };
+        QQuickItem *hereDrop = nullptr;
+        QTRY_VERIFY((hereDrop = findBackdrop(window->contentItem(), deepPath)) != nullptr);
+
+        // Hold near the right edge of `here` (`a/b/c`, at x in [379, 639]).
+        // Navigating to `empty` puts `home` at [0, 260] and `here` (`empty`)
+        // at [261, 521], leaving blank space at x in [522, 640] under `at`.
+        const QPointF at = hereDrop->mapToScene(QPointF(hereDrop->width() - 20, 100));
+        QVERIFY(at.x() > 540);
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(notesPath)});
+        QDragEnterEvent enter(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enter);
+        QVERIFY(enter.isAccepted());
+        QVERIFY(hereDrop->property("containsDrag").toBool());
+
+        backend.navigate(emptyPath);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.path(), emptyPath, 3000);
+        QTRY_VERIFY(!backend.folder()->loading());
+        QTRY_VERIFY(!hereDrop->property("containsDrag").toBool());
+
+        QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &drop);
+        QVERIFY(!drop.isAccepted());
+        QVERIFY(QFile::exists(notesPath));
+        QVERIFY(!QFile::exists(emptyPath + "/notes.txt"));
+    }
+
     // The list gives the rows it scrolls out to the files it scrolls in.
     // One that lands under a still pointer is still hovered, so it takes a
     // new picture for dragging there rather than keep its last file's.
@@ -1251,6 +1580,284 @@ private slots:
         QCOMPARE(around("notes.txt", "text/plain"), QStringList({"Make Executable", "Copy Git Link", "Copy To"}));
     }
 
+    void openWithDialogPicksAnyAppAndNarrowsByTyping()
+    {
+        // Other Application… offers every app that takes a file, not only
+        // those claiming the type: the type's own come first, the default on
+        // top, and typing narrows the list to the one being looked for.
+        QTemporaryDir dir;
+        Theme baseTheme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("baseTheme", &baseTheme);
+        QQmlComponent themeComp(&engine);
+        themeComp.setData(R"(
+            import QtQuick
+            QtObject {
+                property real textScale: 1.0
+                readonly property string fontFamily: baseTheme.fontFamily
+                readonly property int radius: baseTheme.radius
+                readonly property color accent: baseTheme.accent
+                readonly property color accentForeground: baseTheme.accentForeground
+                readonly property color background: baseTheme.background
+                readonly property color darkBackground: baseTheme.darkBackground
+                readonly property color foreground: baseTheme.foreground
+                readonly property color brightForeground: baseTheme.brightForeground
+                readonly property color secondaryForeground: baseTheme.secondaryForeground
+                readonly property color red: baseTheme.red
+            }
+        )", QUrl("file:///MockTheme.qml"));
+        std::unique_ptr<QObject> mockTheme(themeComp.create());
+        QVERIFY2(mockTheme, qPrintable(themeComp.errorString()));
+        engine.rootContext()->setContextProperty("theme", mockTheme.get());
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}, {"dateLocale", ""}});
+        // What the machine has: the type's own default first, then the rest by name.
+        const QJSValue ops = engine.evaluate(R"(
+            (() => {
+                const opened = []
+                const queries = []
+                return {
+                    opened,
+                    queries,
+                    allApps: (path, mime) => {
+                        queries.push([path, mime])
+                        return [{ id: "editor", name: "Zebra", isDefault: true },
+                                { id: "alpha", name: "Alpha" },
+                                { id: "viewer", name: "Viewer" }]
+                    },
+                    openWith: (path, id) => opened.push([path, id])
+                }
+            })()
+        )");
+        engine.rootContext()->setContextProperty("fileOps", QVariant::fromValue(ops));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 640; height: 800; visible: true
+                OpenWithDialog { id: dialog; objectName: "dialog"; anchors.fill: parent }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/OpenWithDialogTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowFocused(window));
+        auto *dialog = window->findChild<QQuickItem *>("dialog");
+        QVERIFY(dialog);
+
+        const QString path = dir.filePath("report.notes");
+        const auto open = [&] {
+            QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, path), Q_ARG(QVariant, QString("text/plain"))));
+            QCoreApplication::processEvents();
+        };
+        const auto names = [&] {
+            QStringList shown;
+            for (const QVariant &app : dialog->property("shown").toList())
+                shown << app.toMap().value("name").toString();
+            return shown;
+        };
+        const QJSValue opened = ops.property("opened");
+        const QJSValue queries = ops.property("queries");
+        const auto lastOpened = [&] {
+            const QJSValue call = opened.property(opened.property("length").toInt() - 1);
+            return QStringList{call.property(0).toString(), call.property(1).toString()};
+        };
+        const auto findOpenButton = [&]() -> QQuickItem * {
+            for (QQuickItem *item : dialog->findChildren<QQuickItem *>())
+                if (item->property("text").toString() == "Open")
+                    return item;
+            return nullptr;
+        };
+        const auto type = [&](const char *text) {
+            for (const char *p = text; *p; ++p)
+                QTest::keyClick(window, *p);
+        };
+
+        // Everything installed is there, the type's app first and the default
+        // on top, and Return takes the default as Open does.
+        open();
+        QCOMPARE(queries.property("length").toInt(), 1);
+        QCOMPARE(queries.property(0).property(0).toString(), path);
+        QCOMPARE(queries.property(0).property(1).toString(), QString("text/plain"));
+        QCOMPARE(names(), QStringList({"Zebra", "Alpha", "Viewer"}));
+        QQuickItem *openButton = findOpenButton();
+        QVERIFY(openButton);
+        QVERIFY(openButton->isEnabled());
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(lastOpened(), QStringList({path, "editor"}));
+        QVERIFY(!dialog->isVisible());
+        QVERIFY(dialog->property("path").toString().isEmpty());
+
+        // An app that doesn't claim the type is found by typing its name, and
+        // Return opens it.
+        open();
+        type("view");
+        QCOMPARE(names(), QStringList({"Viewer"}));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(lastOpened(), QStringList({path, "viewer"}));
+        QVERIFY(!dialog->isVisible());
+
+        // Nothing matches: Open disables, Return does nothing, Escape closes,
+        // and the next dialog starts with no query left over.
+        open();
+        QCOMPARE(names(), QStringList({"Zebra", "Alpha", "Viewer"}));
+        type("nothing");
+        QVERIFY(names().isEmpty());
+        QVERIFY(!openButton->isEnabled());
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(opened.property("length").toInt(), 2);
+        QVERIFY(dialog->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QVERIFY(!dialog->isVisible());
+
+        // Tab moves the keyboard to the buttons, as in every dialog, rather
+        // than picking the next app; Shift+Tab brings it back to the field.
+        open();
+        QQuickItem *field = window->activeFocusItem();
+        QVERIFY(field);
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(dialog->property("current").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(window->activeFocusItem()->property("text").toString(), QString("Cancel"));
+        QCOMPARE(dialog->property("current").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QCOMPARE(window->activeFocusItem(), field);
+
+        // Row height scales with theme.textScale so 2.0x text never clips.
+        QCOMPARE(dialog->property("rowHeight").toInt(), 34);
+        mockTheme->setProperty("textScale", 2.0);
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->property("rowHeight").toInt(), 68);
+        QQuickItem *listView = nullptr;
+        for (QQuickItem *item : dialog->findChildren<QQuickItem *>()) {
+            if (item->inherits("QQuickListView")) {
+                listView = item;
+                break;
+            }
+        }
+        QVERIFY(listView);
+        QTRY_COMPARE(listView->height(), 204.0);
+        QMetaObject::invokeMethod(listView, "forceLayout");
+        for (int i = 0; i < 3; ++i) {
+            QQuickItem *row = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(listView, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, i)));
+            QVERIFY2(row, qPrintable(QString("null row at i=%1 count=%2 listH=%3").arg(i).arg(listView->property("count").toInt()).arg(listView->height())));
+            QCOMPARE(row->height(), 68.0);
+            QQuickItem *label = nullptr;
+            for (QQuickItem *child : row->childItems()) {
+                if (child->inherits("QQuickText")) {
+                    label = child;
+                    break;
+                }
+            }
+            QVERIFY(label);
+            QVERIFY2(row->height() >= label->implicitHeight(),
+                     qPrintable(QString("row %1 height %2 < text implicitHeight %3")
+                                    .arg(i).arg(row->height()).arg(label->implicitHeight())));
+        }
+    }
+
+    void fileMenuOffersOtherAppsForFilesAndFolders()
+    {
+        // Open With is on a folder's menu as it is on a file's, so a project
+        // opens in an editor from the folder itself, and the submenu puts the
+        // type's apps above the separator and Other Application…, while broken
+        // symlinks hide Open With altogether.
+        QTemporaryDir dir;
+        Theme theme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}, {"dateLocale", ""}});
+        const QJSValue fileOps = engine.evaluate(R"(({
+            inTrash: () => false,
+            appsFor: (path, mime) => mime === "text/plain"
+                ? [{ id: "alpha", name: "Alpha", isDefault: true }, { id: "beta", name: "Beta", isDefault: false }]
+                : [],
+            undoName: "",
+            canPaste: false, shiftHeld: () => false, canBurn: () => false,
+            burnTargets: () => [], canSetExecutable: () => false, executable: () => false,
+            canExtract: () => false, openWith: () => {}, defaultAppName: () => "", open: () => {}
+        }))");
+        const QJSValue backend = engine.evaluate("({ path: '/home/x', details: {}, folder: { showHidden: false } })");
+        const QJSValue plugins = engine.evaluate("({ actionsFor: () => [] })");
+        const QJSValue places = engine.evaluate("({ isPinned: () => false, hiddenFromHome: () => false })");
+        engine.rootContext()->setContextProperty("fileOps", QVariant::fromValue(fileOps));
+        engine.rootContext()->setContextProperty("backend", QVariant::fromValue(backend));
+        engine.rootContext()->setContextProperty("plugins", QVariant::fromValue(plugins));
+        engine.rootContext()->setContextProperty("places", QVariant::fromValue(places));
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 800; height: 600; visible: true
+                property var asked: []
+                FileMenu { id: menu }
+                Connections {
+                    target: menu
+                    function onOpenWithRequested(path, mime) { asked = [path, mime] }
+                }
+                function other(target) {
+                    menu.show(target, target.path.replace(/\/[^\/]*$/, ''))
+                    let found = null
+                    for (let i = 0; i < menu.count; ++i) {
+                        const entry = menu.itemAt(i)
+                        if (entry && entry.subMenu && entry.subMenu.title === "Open With") {
+                            found = { shown: entry.shown, items: [] }
+                            for (let j = 0; j < entry.subMenu.count; ++j) {
+                                const sub = entry.subMenu.itemAt(j)
+                                if (sub && sub.shown)
+                                    found.items.push(sub.text || "")
+                            }
+                            if (target.trigger)
+                                for (let j = 0; j < entry.subMenu.count; ++j)
+                                    if (entry.subMenu.itemAt(j).text === "Other Application…")
+                                        entry.subMenu.itemAt(j).triggered()
+                        }
+                    }
+                    menu.close()
+                    return found
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/FileMenuOpenWithTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        const auto other = [&](const QString &path, bool isDir, const QString &mime, bool trigger) {
+            QVariant found;
+            const QVariant target = QVariantMap{{"path", path}, {"name", QFileInfo(path).fileName()},
+                                                {"isDir", isDir}, {"mime", mime}, {"trigger", trigger}};
+            QMetaObject::invokeMethod(root.get(), "other", Q_RETURN_ARG(QVariant, found), Q_ARG(QVariant, target));
+            return found.toMap();
+        };
+
+        // File with claiming apps: apps appear above the separator and Other Application….
+        const QVariantMap textFound = other("/home/x/notes.txt", false, "text/plain", false);
+        QVERIFY(textFound.value("shown").toBool());
+        QCOMPARE(textFound.value("items").toStringList(),
+                 QStringList({"Alpha (default)", "Beta", "", "Other Application…"}));
+
+        // Folder with no claiming apps: separator stays hidden and Other Application… is offered.
+        const QVariantMap dirFound = other("/home/x/project", true, "inode/directory", false);
+        QVERIFY(dirFound.value("shown").toBool());
+        QCOMPARE(dirFound.value("items").toStringList(), QStringList({"Other Application…"}));
+
+        // Broken or looping symlink: Open With is hidden.
+        const QVariantMap linkFound = other("/home/x/broken.txt", false, "inode/symlink", false);
+        QVERIFY(!linkFound.value("shown").toBool());
+
+        // The folder's own type goes with it, so the dialog can ask for the
+        // apps that claim one before the rest.
+        other("/home/x/project", true, "inode/directory", true);
+        const QVariantList asked = root->property("asked").toList();
+        QCOMPARE(asked.value(0).toString(), QString("/home/x/project"));
+        QCOMPARE(asked.value(1).toString(), QString("inode/directory"));
+    }
+
     void fileMenuFromKeyboardActsOnFullSelection()
     {
         QTemporaryDir home, plugins;
@@ -1893,6 +2500,7 @@ private slots:
                 property alias cursor: folderView.currentIndex
                 FolderList { id: folderView; anchors.fill: parent; Component.onCompleted: focusView() }
                 function clickRow(row, modifiers) { folderView.itemAtIndex(row).clicked(modifiers) }
+                function letGo() { folderView.letGo() }
                 function hasRow(row) { return folderView.itemAtIndex(row) !== null }
                 function rowPath(row) { const it = folderView.itemAtIndex(row); return it ? it.path : "" }
             }
@@ -1953,15 +2561,15 @@ private slots:
         // it, not from where its row was.
         folder->setExpanded(0, false);
         QCOMPARE(folder->rowCount(), 2);
-        QDir(home.path()).mkpath("files/beta");
-        write(home.filePath("files/beta/in-beta.txt"), "x");
+        QDir(home.path()).mkpath("files/bar");
+        write(home.filePath("files/bar/in-bar.txt"), "x");
         QTRY_COMPARE(folder->rowCount(), 3);
         QTRY_VERIFY([&] {
             QVariant path;
             QMetaObject::invokeMethod(root.get(), "rowPath", Q_RETURN_ARG(QVariant, path), Q_ARG(QVariant, 2));
             return path.toString() == home.filePath("files/beside.txt");
         }());
-        // alpha, beta, beside.txt: start on alpha, Shift-click beside.txt.
+        // alpha, bar, beside.txt: start on alpha, Shift-click beside.txt.
         QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 0), Q_ARG(QVariant, 0));
         QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 2), Q_ARG(QVariant, int(Qt::ShiftModifier)));
         QCOMPARE(folder->selectedCount(), 3);
@@ -1970,14 +2578,25 @@ private slots:
         QTRY_VERIFY([&] {
             QVariant path;
             QMetaObject::invokeMethod(root.get(), "rowPath", Q_RETURN_ARG(QVariant, path), Q_ARG(QVariant, 2));
-            return path.toString() == home.filePath("files/beta/in-beta.txt");
+            return path.toString() == home.filePath("files/bar/in-bar.txt");
         }());
-        // alpha, beta, in-beta.txt, beside.txt: Shift-click in-beta.txt
+        // alpha, bar, in-bar.txt, beside.txt: Shift-click in-bar.txt
         // selects alpha through it.
         QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 2), Q_ARG(QVariant, int(Qt::ShiftModifier)));
         QCOMPARE(folder->selectedCount(), 3);
         QVERIFY(folder->isSelected(0));
         QVERIFY(!folder->isSelected(3));
+
+        // With nothing selected and no cursor (a click on empty space), the
+        // first Shift-click starts the range and the second extends it.
+        folder->clearSelection();
+        QMetaObject::invokeMethod(root.get(), "letGo");
+        QCOMPARE(folder->selectedCount(), 0);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 1), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 1);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 3), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 3);
+        QVERIFY(!folder->isSelected(0));
     }
 
     // Renamed inside a folder opened in the list's tree, an item stays
@@ -2018,6 +2637,8 @@ private slots:
                 function raise() {}
                 function requestActivate() {}
                 FolderPane { id: pane; anchors.fill: parent; focus: true }
+                // Collects garbage while the pane's view is still loading.
+                Loader { sourceComponent: Item { Component.onCompleted: gc() } }
                 Component.onCompleted: activePane = pane
                 readonly property var paneItem: pane
             }
@@ -2058,6 +2679,244 @@ private slots:
         QTRY_COMPARE(rowHeight(), 32.0);
         QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
         QTRY_COMPARE(rowHeight(), 24.0);
+    }
+
+    // The columns follow the same size step as the list: their rows grow
+    // with Ctrl+=, Ctrl+scroll and shrink with Ctrl+- / Ctrl+0, without
+    // scrolling a scrollable column when Ctrl+wheel is used.
+    void columnRowsFollowTheSizeStep()
+    {
+        QTemporaryDir home, plugins;
+        QDir(home.path()).mkpath("files/00-sub");
+        write(home.filePath("files/00-sub/leaf.txt"), "x");
+        for (int i = 0; i < 60; ++i)
+            write(home.filePath(QString("files/f%1.txt").arg(i, 2, 10, QChar('0'))), "x");
+        Backend backend(home.path());
+        Theme theme(home.filePath("theme"));
+        Places places(home.path());
+        FileOps fileOps;
+        Plugins bundled("en", {plugins.path()}, home.filePath("folio.conf"));
+        Translator translator(home.filePath("language"), home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &bundled);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", &places);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                width: 900; height: 620; visible: true
+                property string viewMode: "columns"
+                property real zoom: 1
+                property bool split: false
+                property bool helpVisible: false
+                property var activePane: null
+                function raise() {}
+                function requestActivate() {}
+                FolderPane { id: pane; anchors.fill: parent; focus: true }
+                Component.onCompleted: activePane = pane
+                readonly property var paneItem: pane
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnSizeTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *pane = root->property("paneItem").value<QObject *>();
+        const QString filesPath = home.filePath("files");
+        const QString subPath = home.filePath("files/00-sub");
+        backend.navigate(filesPath);
+        QTRY_COMPARE(backend.folder()->count(), 61);
+        QCOMPARE(backend.folder()->indexOfPath(subPath), 0);
+        QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
+        QQuickItem *columns = nullptr;
+        for (auto *item : root->findChildren<QQuickItem *>())
+            if (item->metaObject()->indexOfProperty("rowHeight") >= 0
+                && item->metaObject()->indexOfProperty("columnStep") >= 0)
+                columns = item;
+        QVERIFY(columns);
+
+        // Select the subfolder (row 0) so ancestor, here, and inside columns are all visible.
+        QQuickItem *here = nullptr;
+        for (auto *item : columns->findChildren<QQuickItem *>()) {
+            if (item->inherits("QQuickListView") && item->property("model").value<QObject *>() == backend.folder()) {
+                here = item;
+                break;
+            }
+        }
+        QVERIFY(here);
+        QTest::keyClick(window, Qt::Key_Home);
+        QTRY_COMPARE(here->property("currentIndex").toInt(), 0);
+
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> findColumnByPath =
+            [&](QQuickItem *parent, const QString &path) -> QQuickItem * {
+            for (auto *item : parent->childItems()) {
+                if (item->inherits("QQuickListView") && item->isVisible()) {
+                    if (const auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>()))
+                        if (model->path() == path)
+                            return item;
+                }
+                if (auto *found = findColumnByPath(item, path))
+                    return found;
+            }
+            return nullptr;
+        };
+        QQuickItem *ancestor = nullptr;
+        QQuickItem *inside = nullptr;
+        QTRY_VERIFY((ancestor = findColumnByPath(columns, home.path())) != nullptr);
+        QTRY_VERIFY((inside = findColumnByPath(columns, subPath)) != nullptr);
+
+        // A drawn row inside a specific column.
+        const std::function<qreal(QQuickItem *)> rowIn = [&](QQuickItem *parent) -> qreal {
+            for (auto *item : parent->childItems()) {
+                if (item->metaObject()->indexOfProperty("picture") >= 0 && item->isVisible())
+                    return item->height();
+                if (const qreal found = rowIn(item))
+                    return found;
+            }
+            return 0.0;
+        };
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+        QTRY_COMPARE(rowIn(ancestor), 32.0);
+        QTRY_COMPARE(rowIn(here), 32.0);
+        QTRY_COMPARE(rowIn(inside), 32.0);
+
+        // Ctrl+= grows rows across all three columns (ancestor, here, inside).
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 40.0);
+        QTRY_COMPARE(rowIn(ancestor), 40.0);
+        QTRY_COMPARE(rowIn(here), 40.0);
+        QTRY_COMPARE(rowIn(inside), 40.0);
+
+        // Ctrl+0 resets to 1.0x, Ctrl+- shrinks to 0.75x (24 px).
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+        QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+        QTRY_COMPARE(root->property("zoom").toReal(), 0.75);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 24.0);
+        QTRY_COMPARE(rowIn(ancestor), 24.0);
+        QTRY_COMPARE(rowIn(here), 24.0);
+        QTRY_COMPARE(rowIn(inside), 24.0);
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+
+        // Ctrl+scroll DOWN and UP over a scrollable column (contentY > 0) steps zoom
+        // without scrolling the column's contentY.
+        here->setProperty("currentIndex", 8);
+        here->setProperty("contentY", 160.0);
+        QTRY_COMPARE(here->property("contentY").toReal(), 160.0);
+        const QPointF hereCenter = here->mapToScene(QPointF(here->width() / 2, here->height() / 2));
+
+        QWheelEvent ctrlDown(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, -120),
+                             Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &ctrlDown);
+        QTRY_COMPARE(root->property("zoom").toReal(), 0.75);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 24.0);
+        QTest::qWait(50);
+        QCOMPARE(here->property("contentY").toReal(), 160.0);
+
+        QWheelEvent ctrlUp(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, 240),
+                           Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &ctrlUp);
+        QTRY_COMPARE(root->property("zoom").toReal(), 1.25);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 40.0);
+        QTest::qWait(50);
+        QCOMPARE(here->property("contentY").toReal(), 160.0);
+
+        // Plain scroll (no Ctrl) still passes through to the column underneath.
+        QWheelEvent plainDown(hereCenter, window->mapToGlobal(hereCenter), QPoint(), QPoint(0, -120),
+                              Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &plainDown);
+        QTRY_VERIFY(here->property("contentY").toReal() > 160.0);
+        QCOMPARE(root->property("zoom").toReal(), 1.25);
+
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 32.0);
+
+        // Zooming in keeps the selected row on screen, even from the end of a long column.
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_COMPARE(here->property("currentIndex").toInt(), 60);
+        const auto selectedRowShown = [&] {
+            auto *row = here->property("currentItem").value<QQuickItem *>();
+            if (!row)
+                return false;
+            const QRectF rect = row->mapRectToItem(here, QRectF(0, 0, row->width(), row->height()));
+            return rect.top() >= 0 && rect.bottom() <= here->height();
+        };
+        QTRY_VERIFY(selectedRowShown());
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(columns->property("rowHeight").toReal(), 48.0);
+        QTRY_VERIFY(selectedRowShown());
+    }
+
+    // Narrow file chooser column clamping respects the zoomed row width at
+    // 2.0x textScale + 2.0x zoom so rows are never crushed narrower than a zoomed FileRow.
+    void narrowChooserColumnsRespectZoom()
+    {
+        QTemporaryDir home, cfgDir;
+        QDir(home.path()).mkpath("files/sub");
+        write(home.filePath("files/sub/leaf.txt"), "x");
+        const auto configEnv = envGuard("XDG_CONFIG_HOME", cfgDir.path());
+        QDir(cfgDir.path()).mkpath("omarchy");
+        write(cfgDir.filePath("omarchy/shell.toml"), "[font]\nbase-size = 24\n");
+
+        Backend backend(home.path());
+        backend.navigate(home.filePath("files"));
+        QTRY_COMPARE(backend.folder()->count(), 1);
+        Theme theme(home.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), 2.0);
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", true);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", home.path()}});
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 520; height: 500; visible: true
+                FolderColumns { id: columns; anchors.fill: parent }
+                readonly property var columnsItem: columns
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ChooserZoomClampTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *columns = root->property("columnsItem").value<QQuickItem *>();
+        QVERIFY(columns);
+
+        // At 2.0x textScale, preferred = 520 and half = floor((520 - 1) / 2) = 259.
+        // At 1.0x zoom: minReadable = 172 + 40 + 28 = 240 <= 259, so two columns fit (259 px each).
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 259);
+
+        // At 2.0x zoom: minReadable = 172 + 80 + 28 = 280 > 259, so clamping must NOT crush
+        // columns to 259 px; it falls back to fitting one readable column (520 px).
+        columns->setProperty("zoom", 2.0);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 520);
+        QVERIFY(columns->property("columnWidth").toInt() >= 280);
+
+        // Widening to 580 px (half = 289 >= 280) allows two readable zoomed columns again.
+        window->resize(580, 500);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 289);
+
+        // Narrower than one readable zoomed column (250 px < 280 px): hold the
+        // readable floor (280 px) instead of jumping to the 520 px preferred width.
+        window->resize(250, 500);
+        QTRY_COMPARE(columns->property("columnWidth").toInt(), 280);
     }
 
     void listKeepsARenamedNestedItemSelected()
@@ -2400,6 +3259,40 @@ private slots:
         // A click on a tile's picture still picks that tile.
         QTest::mouseClick(window, Qt::LeftButton, {}, QPoint(100, 60));
         QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a")}));
+
+        // Ctrl+click adds another one, and rapidly Ctrl+clicking the exact same
+        // spot again removes it without triggering double-click activation.
+        QVERIFY(QDir(home.path()).mkdir("zdir"));
+        QTRY_COMPARE(backend.folder()->rowCount(), 8);
+        QTest::mouseClick(window, Qt::LeftButton, {}, QPoint(100, 60));
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a")}));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, QPoint(500, 260), 1);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a"), home.filePath("zdir")}));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, QPoint(500, 260), 1);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a")}));
+        QCOMPARE(backend.path(), home.path());
+
+        // Ctrl+clicking empty space between tiles preserves the selection.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, QPoint(200, 100));
+        QCOMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a")}));
+
+        // Ctrl+Shift+click adds a disjoint range without dropping the first selection.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, QPoint(500, 60));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier | Qt::ShiftModifier, QPoint(900, 60));
+        QTRY_COMPARE(backend.folder()->selectedPaths(),
+                     QStringList({home.filePath("a"), home.filePath("c"), home.filePath("d"), home.filePath("e")}));
+
+        // A band started with Ctrl held adds to what's selected.
+        QTest::mouseClick(window, Qt::LeftButton, {}, QPoint(100, 60));
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a")}));
+        QTest::mousePress(window, Qt::LeftButton, Qt::ControlModifier, QPoint(200, 100));
+        for (int step = 1; step <= 10; ++step)
+            QTest::mouseEvent(QTest::MouseMove, window, Qt::NoButton, Qt::ControlModifier,
+                              QPoint(200 + step * 30, 100 + step * 15));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::ControlModifier, QPoint(500, 250));
+        QTRY_COMPARE(backend.folder()->selectedPaths(),
+                     QStringList({home.filePath("a"), home.filePath("b"), home.filePath("c"),
+                                  home.filePath("g"), home.filePath("zdir")}));
     }
 
     void folderViewsKeepNoCacheBuffer_data()
@@ -3277,6 +4170,50 @@ private slots:
         QCOMPARE(opsA.undoName(), QString());
     }
 
+    void previewCopiesSelectedTextWithoutMovingFocus()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("sample.txt");
+        write(path, "before selected after");
+        Previewer previewer([](const QString &) -> QString { return {}; });
+        previewer.start(path, false, "name");
+
+        Theme theme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+        engine.rootContext()->setContextProperty("previewer", &previewer);
+        QQmlComponent component(&engine, QUrl("qrc:/FolioUI/PreviewWindow.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        QQuickItem *body = nullptr;
+        QTRY_VERIFY((body = window->findChild<QQuickItem *>("previewText")) != nullptr);
+        QTRY_COMPARE(body->property("text").toString(), QString("before selected after"));
+        QVERIFY(QMetaObject::invokeMethod(body, "select", 7, 15));
+        QVERIFY(!body->hasActiveFocus());
+
+        auto *clipboard = QGuiApplication::clipboard();
+        clipboard->setText("previous clipboard contents");
+        window->setProperty("helpVisible", true);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("previous clipboard contents"));
+
+        window->setProperty("helpVisible", false);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QTRY_COMPARE(clipboard->text(), QString("selected"));
+        QVERIFY(!body->hasActiveFocus());
+
+        QVERIFY(QMetaObject::invokeMethod(body, "deselect"));
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("selected"));
+    }
+
     void fileMenuAndPreviewWindowHandleInvalidLinks()
     {
         QTemporaryDir dir;
@@ -3339,11 +4276,13 @@ private slots:
 
             const QStringList realMenu = entries(realEntry);
             QVERIFY2(realMenu.contains("Preview"), qPrintable(realMenu.join(", ")));
+            QVERIFY2(realMenu.contains("Open With"), qPrintable(realMenu.join(", ")));
 
             for (const FolderModel::Entry &invalid : {brokenEntry, loopEntry}) {
                 const QStringList shown = entries(invalid);
                 QVERIFY2(shown.contains("Preview"), qPrintable(shown.join(", ")));
                 QVERIFY2(!shown.contains("Open"), qPrintable(shown.join(", ")));
+                QVERIFY2(!shown.contains("Open With"), qPrintable(shown.join(", ")));
                 QVERIFY2(!shown.isEmpty() && shown.first() != "-", qPrintable(shown.join(", ")));
             }
         }
@@ -3767,27 +4706,38 @@ private slots:
         const QVariantList groups = host.root->property("groups").toList();
         bool foundHomeEnd = false;
         bool foundAltD = false;
+        bool foundSortOrder = false;
+        bool foundFoldersFirst = false;
         for (const QVariant &entry : groups) {
             const QVariantMap group = entry.toMap();
-            if (group.value("title").toString() != QStringLiteral("Moving around"))
-                continue;
+            const QString title = group.value("title").toString();
             for (const QVariant &rowVar : group.value("shortcuts").toList()) {
                 const QVariantList row = rowVar.toList();
                 const QString label = row.value(0).toString();
                 const QVariantList ways = row.value(1).toList();
-                if (label == QStringLiteral("First or last item")) {
+                if (title == QStringLiteral("Moving around") && label == QStringLiteral("First or last item")) {
                     const QVariantList expected{QVariantList{"Home"}, QVariantList{"End"}};
                     QCOMPARE(ways, expected);
                     foundHomeEnd = true;
-                } else if (label == QStringLiteral("Type a path or a server's address")) {
+                } else if (title == QStringLiteral("Moving around") && label == QStringLiteral("Type a path or a server's address")) {
                     const QVariantList expected{QVariantList{"Ctrl", "L"}, QVariantList{"Alt", "D"}};
                     QCOMPARE(ways, expected);
                     foundAltD = true;
+                } else if (title == QStringLiteral("View") && label == QStringLiteral("Next or previous sort order")) {
+                    const QVariantList expected{QVariantList{"Ctrl", "S"}, QVariantList{"Ctrl", "Shift", "S"}};
+                    QCOMPARE(ways, expected);
+                    foundSortOrder = true;
+                } else if (title == QStringLiteral("View") && label == QStringLiteral("Folders first")) {
+                    const QVariantList expected{QVariantList{"Ctrl", "Alt", "S"}};
+                    QCOMPARE(ways, expected);
+                    foundFoldersFirst = true;
                 }
             }
         }
         QVERIFY(foundHomeEnd);
         QVERIFY(foundAltD);
+        QVERIFY(foundSortOrder);
+        QVERIFY(foundFoldersFirst);
     }
 
     void folioCheckBoxAndCheckedMenuItemsWorkConsistently()
@@ -4034,6 +4984,7 @@ private slots:
                     signal renamed(string from, string to)
                     signal done(string folder, string name)
                     signal failed(string message)
+                    signal asked()
                     signal notice(string notice)
                     signal activateRequested()
                     signal releasing(string root)
@@ -4875,6 +5826,234 @@ private slots:
         QTRY_VERIFY(f.pane->property("fileKeys").toBool());
     }
 
+    void sortSaidStaysInsideANarrowPane()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        write(dir.filePath("a.txt"), "x");
+        write(dir.filePath("b.txt"), "xx");
+        // Split at the window's narrowest: each pane is as narrow as Files makes one.
+        FolioWindowFixture f(dir.path(), dir.path(), QStringLiteral("list"), QSize(720, 640), 2, 1);
+        QVERIFY(f.ready);
+        auto *said = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
+        auto *words = f.rightPane->findChild<QQuickItem *>(QStringLiteral("sortSaidText"));
+        auto *fade = said ? said->findChild<QObject *>(QStringLiteral("sortSaidFade")) : nullptr;
+        QVERIFY(said && words && fade);
+        const QString longWords = QStringLiteral("Biggest first, then the next biggest, and so on down to the smallest");
+        const auto verifyContained = [&](const char *label) {
+            QTRY_VERIFY(said->isVisible());
+            // Let RowLayout and Row polish after a scale or text change.
+            QTRY_VERIFY(said->parentItem()->width() > 0 && said->parentItem()->height() > 0);
+            QTRY_VERIFY(words->width() > 0 && words->width() < words->property("implicitWidth").toReal());
+            QTRY_VERIFY(said->width() > words->width());
+            QTRY_VERIFY(said->height() > words->height());
+            const qreal room = said->parentItem()->width();
+            const qreal paneHeight = said->parentItem()->height();
+            const QString state = QStringLiteral("%1: room=%2 paneH=%3 said=(%4,%5 %6x%7) words=(%8x%9 lines=%10)")
+                                      .arg(QLatin1String(label))
+                                      .arg(room)
+                                      .arg(paneHeight)
+                                      .arg(said->x())
+                                      .arg(said->y())
+                                      .arg(said->width())
+                                      .arg(said->height())
+                                      .arg(words->width())
+                                      .arg(words->height())
+                                      .arg(words->property("lineCount").toInt());
+            QVERIFY2(words->property("lineCount").toInt() <= 2, qPrintable(state));
+            QVERIFY2(said->width() <= room - 24 + 0.5, qPrintable(state));
+            QVERIFY2(said->x() >= 0, qPrintable(state));
+            QVERIFY2(said->x() + said->width() <= room + 0.5, qPrintable(state));
+            QVERIFY2(said->y() >= 0, qPrintable(state));
+            QVERIFY2(said->height() <= paneHeight, qPrintable(state));
+            QVERIFY2(said->y() + said->height() <= paneHeight + 0.5, qPrintable(state));
+        };
+        // Words longer than the pane is wide, as the sort orders' are at twice
+        // the text size or in a long language: they wrap, and nothing reaches
+        // past the files.
+        QMetaObject::invokeMethod(said, "say", Q_ARG(QVariant, QStringLiteral("sort-size")),
+                                  Q_ARG(QVariant, longWords));
+        verifyContained("1.0x");
+        if (QTest::currentTestFailed())
+            return;
+
+        // At 2.0x textScale in the same narrow split pane, the two-line cap and
+        // elide keep the toast bounded vertically instead of overflowing the pane.
+        const qreal unscaledRoom = said->parentItem()->width();
+        QTemporaryDir configDir;
+        QVERIFY(configDir.isValid());
+        const auto configEnv = envGuard("XDG_CONFIG_HOME", configDir.path());
+        QVERIFY(QDir(configDir.path()).mkpath("omarchy"));
+        write(configDir.filePath("omarchy/shell.toml"), "[font]\nbase-size = 24\n");
+        f.theme.followSystemFont();
+        QTRY_COMPARE_WITH_TIMEOUT(f.theme.textScale(), 2.0, 2000);
+        // Wait for the widened sidebar to squeeze the split pane narrower.
+        QTRY_VERIFY(said->parentItem()->width() < unscaledRoom);
+        QMetaObject::invokeMethod(said, "say", Q_ARG(QVariant, QStringLiteral("sort-size")),
+                                  Q_ARG(QVariant, longWords));
+        verifyContained("2.0x");
+        if (QTest::currentTestFailed())
+            return;
+        QVERIFY(words->property("truncated").toBool());
+
+        // Re-pressing Ctrl+S mid-fade stops the fade first, snaps opacity back to 1,
+        // and keeps the toast visible instead of letting the old fade hide it.
+        QMetaObject::invokeMethod(f.rightPane, "focusView");
+        QTRY_VERIFY(f.rightPane->property("keys").toBool());
+        fade->setProperty("duration", 1500);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(fade->property("running").toBool()
+                                     && said->opacity() > 0.0 && said->opacity() < 1.0,
+                                 2500);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!fade->property("running").toBool());
+        QCOMPARE(said->opacity(), 1.0);
+        QVERIFY(said->isVisible());
+        QTest::qWait(300);
+        QVERIFY(!fade->property("running").toBool());
+        QCOMPARE(said->opacity(), 1.0);
+        QVERIFY(said->isVisible());
+    }
+
+    void typingNarrowsTheFolderInEveryView()
+    {
+        for (const QString &mode : {QStringLiteral("list"), QStringLiteral("grid"), QStringLiteral("columns")}) {
+            QTemporaryDir dir;
+            QVERIFY(QDir(dir.path()).mkpath("Projects"));
+            write(dir.filePath("budget.ods"), "x");
+            write(dir.filePath("poem.md"), "x");
+            write(dir.filePath("plan.txt"), "x");
+
+            FolioWindowFixture f(dir.path(), dir.path(), mode, QSize(1000, 640), 4);
+            QVERIFY2(f.ready, qPrintable(mode));
+            FolderModel *m = f.backend->folder();
+            QQuickItem *pathBar = findVisibleItem(f.pane, [](QQuickItem *item) {
+                return item->metaObject()->indexOfMethod("narrowBy(QVariant)") >= 0;
+            });
+            QVERIFY(pathBar);
+            QMetaObject::invokeMethod(f.pane, "focusView");
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+
+            // The first letter narrows the folder at once, and the typing goes on in the field.
+            typeText(f.window, QStringLiteral("p"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("p"));
+            QCOMPARE(m->count(), 3);
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            typeText(f.window, QStringLiteral("La"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pLa"));
+            QCOMPARE(m->count(), 1);
+            QCOMPARE(m->get(0).value("name").toString(), QStringLiteral("plan.txt"));
+            QCOMPARE(m->query(), QString());
+
+            // ↓ goes to the matches, the narrowing kept, with the cursor on the first.
+            QTest::keyClick(f.window, Qt::Key_Down);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QCOMPARE(m->narrow(), QStringLiteral("pLa"));
+            QTRY_COMPARE(f.pane->property("currentIndex").toInt(), 0);
+            QCOMPARE(m->selectedPaths(), QStringList{dir.filePath("plan.txt")});
+
+            // Typing again over the files goes on where the narrowing left off.
+            typeText(f.window, QStringLiteral("n"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pLan"));
+            QVERIFY(pathBar->property("searchFocused").toBool());
+
+            // Escape ends it, and the cursor stays on the item it was on.
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 4);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QCOMPARE(m->selectedPaths(), QStringList{dir.filePath("plan.txt")});
+
+            // A / typed while narrowing searches every folder below for the same text
+            // (whether pressed from the field or from the files after ↓).
+            write(dir.filePath("Projects/plan b.txt"), "x");
+            typeText(f.window, QStringLiteral("plan"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("plan"));
+            QTest::keyClick(f.window, Qt::Key_Down);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            typeText(f.window, QStringLiteral("/"));
+            QTRY_COMPARE(m->query(), QStringLiteral("plan"));
+            QCOMPARE(m->narrow(), QString());
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            QQuickItem *searchField = findVisibleItem(pathBar, [](QQuickItem *item) {
+                return item->inherits("QQuickTextInput") && item->hasActiveFocus();
+            });
+            QVERIFY(searchField);
+            QCOMPARE(searchField->property("text").toString(), QStringLiteral("plan"));
+            QTRY_COMPARE(m->count(), 2);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->query(), QString());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Typing / directly in the narrowing field also promotes it to a search below.
+            typeText(f.window, QStringLiteral("plan"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("plan"));
+            typeText(f.window, QStringLiteral("/"));
+            QTRY_COMPARE(m->query(), QStringLiteral("plan"));
+            QCOMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 2);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->query(), QString());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Enter opens the first match: into a folder, which ends the narrowing.
+            typeText(f.window, QStringLiteral("proj"));
+            QTRY_COMPARE(m->count(), 1);
+            QTest::keyClick(f.window, Qt::Key_Return);
+            QTRY_COMPARE(f.backend->path(), dir.filePath("Projects"));
+            QCOMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 1);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QVERIFY(!pathBar->property("searching").toBool());
+            QTest::keyClick(f.window, Qt::Key_Backspace);
+            QTRY_COMPARE(f.backend->path(), dir.path());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Going to another folder while typing (Alt+← works from the
+            // field, back into Projects here) ends the filter: nothing typed for this folder is left
+            // to filter the next one.
+            typeText(f.window, QStringLiteral("pl"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pl"));
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            QTest::keyClick(f.window, Qt::Key_Left, Qt::AltModifier);
+            QTRY_COMPARE(f.backend->path(), dir.filePath("Projects"));
+            QCOMPARE(m->narrow(), QString());
+            QVERIFY(!pathBar->property("narrowing").toBool());
+            QTRY_VERIFY(!pathBar->property("searching").toBool());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTRY_COMPARE(m->count(), 1);
+            typeText(f.window, QStringLiteral("b"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("b"));
+            QCOMPARE(m->count(), 1);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTest::keyClick(f.window, Qt::Key_Backspace);
+            QTRY_COMPARE(f.backend->path(), dir.path());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Q is a letter too: it narrows, shows a no-matches placeholder (even
+            // in columns), keeps the window open, and Escape restores the prior item.
+            QMetaObject::invokeMethod(f.pane, "focusView");
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            const QStringList beforeQ = m->selectedPaths();
+            QVERIFY(!beforeQ.isEmpty());
+            typeText(f.window, QStringLiteral("q"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("q"));
+            QCOMPARE(m->count(), 0);
+            QVERIFY(f.window->isVisible());
+            const QString expectedEmpty = mode == QStringLiteral("columns")
+                ? QStringLiteral("No matches")
+                : QStringLiteral("Nothing matches \u201cq\u201d");
+            QTRY_VERIFY2(findVisibleItem(f.pane, [&](QQuickItem *item) {
+                return item->property("text").toString() == expectedEmpty;
+            }) != nullptr, qPrintable(mode + ": missing " + expectedEmpty));
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QCOMPARE(m->selectedPaths(), beforeQ);
+        }
+    }
+
     void viewButtonsSortMenuAndKeyboardOrdering()
     {
         QTemporaryDir dir;
@@ -4900,6 +6079,14 @@ private slots:
         setMtime(alphaPath, base);
         setMtime(gammaPath, base.addSecs(3600));
         setMtime(betaPath, base.addSecs(7200));
+        // Put zdir's mtime between alpha.txt and gamma.txt so mixed Newest/Oldest
+        // ordering is deterministic and visibly distinct from folders-first.
+        {
+            const QByteArray dirEncoded = QFile::encodeName(dir.filePath("zdir"));
+            const qint64 secs = base.addSecs(1800).toSecsSinceEpoch();
+            const struct timespec times[2] = {{secs, 0}, {secs, 0}};
+            QCOMPARE(::utimensat(AT_FDCWD, dirEncoded.constData(), times, 0), 0);
+        }
 
         FolioWindowFixture f(dir.path(), dir.path(), QStringLiteral("list"), QSize(1000, 640), 4);
         QVERIFY(f.ready);
@@ -4919,14 +6106,15 @@ private slots:
         QVERIFY(sortBtn && sortLoader);
         QVERIFY(!sortLoader->property("active").toBool());
 
-        // 1. Opening SortMenu lazily populates all 5 sort orders and checks the active one.
+        // 1. Opening SortMenu lazily populates all 5 sort orders + separator + Folders first
+        //    and checks the active order (with Folders first unchecked by default).
         clickItem(f.window, sortBtn);
         QTRY_VERIFY(sortLoader->property("active").toBool());
         QObject *sortMenu = sortLoader->property("item").value<QObject *>();
         QVERIFY(sortMenu);
         QTRY_VERIFY(sortMenu->property("visible").toBool());
         QVERIFY(sortBtn->property("active").toBool());
-        QCOMPARE(sortMenu->property("count").toInt(), 5);
+        QCOMPARE(sortMenu->property("count").toInt(), 7);
 
         const QStringList expectedLabels{"Name", "Kind", "Newest", "Oldest", "Size"};
         for (int i = 0; i < expectedLabels.size(); ++i) {
@@ -4935,6 +6123,10 @@ private slots:
             QCOMPARE(entry->property("text").toString(), expectedLabels.at(i));
             QCOMPARE(entry->property("checked").toBool(), i == 0);
         }
+        QQuickItem *foldersFirstItem = menuItemAt(sortMenu, 6);
+        QVERIFY(foldersFirstItem);
+        QCOMPARE(foldersFirstItem->property("text").toString(), QStringLiteral("Folders first"));
+        QVERIFY(!foldersFirstItem->property("checked").toBool());
 
         // First open positions SortMenu cleanly above sortButton (never overlapping it).
         auto *firstBg = sortMenu->property("background").value<QQuickItem *>();
@@ -4961,9 +6153,9 @@ private slots:
         };
 
         // 2. Selecting each sort order updates sortMode, button glyph/tip, checked state,
-        //    and reorders files while keeping folders first (zdir stays at index 0).
+        //    and reorders files and folders mixed together by default (macOS style).
         chooseFromMenu(4, QStringLiteral("size"), QStringLiteral("sort-size"), QStringLiteral("Biggest first"));
-        QTRY_COMPARE(folderNames(), (QStringList{"zdir", "gamma.txt", "beta.png", "alpha.txt"}));
+        QTRY_COMPARE(folderNames(), (QStringList{"gamma.txt", "beta.png", "alpha.txt", "zdir"}));
 
         // Re-open to verify active checked indicator moved to Size.
         clickItem(f.window, sortBtn);
@@ -4977,18 +6169,44 @@ private slots:
         QTRY_VERIFY(!sortMenu->property("visible").toBool());
 
         chooseFromMenu(2, QStringLiteral("modified"), QStringLiteral("sort-newest"), QStringLiteral("Newest first"));
+        QTRY_COMPARE(folderNames(), (QStringList{"beta.png", "gamma.txt", "zdir", "alpha.txt"}));
+
+        // Toggling "Folders first" in SortMenu moves zdir to the top in Newest order.
+        clickItem(f.window, sortBtn);
+        clickMenuItem(f.window, sortMenu, 6);
+        QTRY_VERIFY(!sortMenu->property("visible").toBool());
+        QTRY_VERIFY(f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"zdir", "beta.png", "gamma.txt", "alpha.txt"}));
 
+        // Toggling it back off restores mixed chronological ordering.
+        clickItem(f.window, sortBtn);
+        QTRY_VERIFY(sortMenu->property("visible").toBool());
+        QVERIFY(menuItemAt(sortMenu, 6)->property("checked").toBool());
+        clickMenuItem(f.window, sortMenu, 6);
+        QTRY_VERIFY(!sortMenu->property("visible").toBool());
+        QTRY_VERIFY(!f.backend->foldersFirst());
+        QTRY_COMPARE(folderNames(), (QStringList{"beta.png", "gamma.txt", "zdir", "alpha.txt"}));
+
         chooseFromMenu(3, QStringLiteral("oldest"), QStringLiteral("sort-oldest"), QStringLiteral("Oldest first"));
-        QTRY_COMPARE(folderNames(), (QStringList{"zdir", "alpha.txt", "gamma.txt", "beta.png"}));
+        QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "zdir", "gamma.txt", "beta.png"}));
 
         chooseFromMenu(1, QStringLiteral("kind"), QStringLiteral("sort-kind"), QStringLiteral("Sorted by kind"));
         QTRY_COMPARE(folderNames(), (QStringList{"zdir", "beta.png", "alpha.txt", "gamma.txt"}));
 
         chooseFromMenu(0, QStringLiteral("name"), QStringLiteral("sort-name"), QStringLiteral("Sorted by name"));
-        QTRY_COMPARE(folderNames(), (QStringList{"zdir", "alpha.txt", "beta.png", "gamma.txt"}));
+        QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
 
-        // 3. Keyboard sort stepping: S steps forward, Shift+S steps backward.
+        // What's picked from the menu is in sight there: nothing is said over the files.
+        auto *said = f.pane->findChild<QQuickItem *>(QStringLiteral("sortSaid"));
+        QVERIFY(said);
+        QVERIFY(!said->isVisible());
+        // Drawn over the files, never under their names.
+        auto *files = said->parentItem()->property("item").value<QQuickItem *>();
+        QVERIFY(files && files->parentItem() == said->parentItem());
+        QVERIFY(said->z() > files->z());
+
+        // 3. Keyboard sort stepping: Ctrl+S steps forward, Ctrl+Shift+S steps backward,
+        //    each order said over the files for a moment.
         QMetaObject::invokeMethod(f.pane, "focusView");
         QTRY_VERIFY(f.pane->property("keys").toBool());
         const QList<QPair<QString, QString>> cycle{
@@ -4999,13 +6217,36 @@ private slots:
             {QStringLiteral("name"), QStringLiteral("sort-name")},
         };
         for (const auto &[mode, glyph] : cycle) {
-            QTest::keyClick(f.window, Qt::Key_S);
+            QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
             QTRY_COMPARE(f.backend->folder()->sortMode(), mode);
             QCOMPARE(sortBtn->property("glyph").toString(), glyph);
+            QVERIFY(said->isVisible());
+            QCOMPARE(said->property("glyph").toString(), glyph);
+            QCOMPARE(said->property("text").toString(), sortBtn->property("text").toString());
         }
-        QTest::keyClick(f.window, Qt::Key_S, Qt::ShiftModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
         QCOMPARE(sortBtn->property("glyph").toString(), QStringLiteral("sort-size"));
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Biggest first"));
+        // It goes by itself.
+        QTRY_VERIFY_WITH_TIMEOUT(!said->isVisible(), 3000);
+        // S alone is a letter like any other: it's typed, and narrows the folder.
+        typeText(f.window, QStringLiteral("s"));
+        QTRY_COMPARE(f.backend->folder()->narrow(), QStringLiteral("s"));
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
+        QVERIFY(!said->isVisible());
+        // Ctrl+S still steps sort while the filter bar has focus (viewKeys).
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
+        QVERIFY(said->isVisible());
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Sorted by name"));
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Biggest first"));
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_COMPARE(f.backend->folder()->narrow(), QString());
+        QMetaObject::invokeMethod(f.pane, "focusView");
+        QTRY_VERIFY(f.pane->property("keys").toBool());
 
         // 4. Opening SortMenu while editing the path (Ctrl+L) dismisses path editing first
         //    so PathBar's focus-loss handler cannot steal focus out from under the menu.
@@ -5021,6 +6262,29 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_Return);
         QTRY_VERIFY(!sortMenu->property("visible").toBool());
         QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
+
+        // Ctrl+Alt+S directly toggles "Folders first" from the keyboard, and
+        // sort/folders-first shortcuts are blocked while HelpOverlay is open.
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
+        QTRY_VERIFY(f.backend->foldersFirst());
+        QTRY_COMPARE(folderNames(), (QStringList{"zdir", "alpha.txt", "beta.png", "gamma.txt"}));
+        QVERIFY(said->isVisible());
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Folders first"));
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
+        QTRY_VERIFY(!f.backend->foldersFirst());
+        QCOMPARE(said->property("text").toString(), QStringLiteral("Folders mixed in"));
+        QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
+
+        f.window->setProperty("helpVisible", true);
+        QTRY_VERIFY(f.pane->property("modalOpen").toBool());
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
+        QVERIFY(!f.backend->foldersFirst());
+        f.window->setProperty("helpVisible", false);
+        QTRY_VERIFY(!f.pane->property("modalOpen").toBool());
 
         // 5. RTL positioning: openMenu anchors the menu above the button aligned to its right edge.
         const Qt::LayoutDirection savedDir = QGuiApplication::layoutDirection();
@@ -5436,10 +6700,10 @@ private slots:
         QCOMPARE(folder->selectedCount(), 1);
         QVERIFY(folder->get(0).value("isDir").toBool());
 
-        // Ctrl, Alt, and Meta arrow combos (with or without Shift) must not move
-        // the cursor, alter selection, expand a folder, navigate, or swallow the key.
+        // Alt and Meta arrow combos, and any of them with Shift (Ctrl+Shift too),
+        // must not move the cursor, alter selection, expand a folder, navigate,
+        // or swallow the key. Ctrl alone moves the cursor (checked below).
         const QList<Qt::KeyboardModifiers> blockedMods = {
-            Qt::ControlModifier,
             Qt::AltModifier,
             Qt::MetaModifier,
             Qt::ControlModifier | Qt::ShiftModifier,
@@ -5451,6 +6715,20 @@ private slots:
         for (Qt::KeyboardModifiers mods : blockedMods) {
             for (Qt::Key key : arrows) {
                 QTest::keyClick(window, key, mods);
+                ++expectedParentArrows;
+                QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+                QCOMPARE(root->property("cursor").toInt(), 0);
+                QCOMPARE(folder->selectedCount(), 1);
+                QVERIFY(!folder->isExpanded(0));
+                QCOMPARE(backend.path(), filesPath);
+            }
+        }
+
+        // In list and columns views, Ctrl+Left/Right don't step into or out of
+        // a folder either: Ctrl only moves the cursor up and down there.
+        if (viewType != QStringLiteral("FolderGrid")) {
+            for (Qt::Key key : { Qt::Key_Left, Qt::Key_Right }) {
+                QTest::keyClick(window, key, Qt::ControlModifier);
                 ++expectedParentArrows;
                 QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
                 QCOMPARE(root->property("cursor").toInt(), 0);
@@ -5590,21 +6868,37 @@ private slots:
         QTRY_COMPARE(backend.folder()->count(), 12);
         QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
 
-        // Move to a middle row where both Up and Down can move, then verify each
-        // Ctrl+arrow separately does not move the cursor or navigate.
+        // Move to a middle row where both Up and Down can move, then check that
+        // Ctrl+arrows move the cursor alone: the selection stays, and nothing
+        // navigates.
         QTest::keyClick(window, Qt::Key_Down);
         const int rowAfterDown = pane->property("currentIndex").toInt();
         QVERIFY(rowAfterDown > 0 && rowAfterDown < 11);
+        const QStringList selectedBefore = backend.folder()->selectedPaths();
+        QCOMPARE(selectedBefore.size(), 1);
         QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
-        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        const int rowAfterCtrlDown = pane->property("currentIndex").toInt();
+        QVERIFY(rowAfterCtrlDown > rowAfterDown);
+        QCOMPARE(backend.folder()->selectedPaths(), selectedBefore);
+        // Ctrl+Space toggles the cursor's item without opening a preview.
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(backend.folder()->selectedCount(), 2);
+        QVERIFY(!backend.previewing());
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(backend.folder()->selectedPaths(), selectedBefore);
+        QVERIFY(!backend.previewing());
         QTest::keyClick(window, Qt::Key_Up, Qt::ControlModifier);
         QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QCOMPARE(backend.folder()->selectedPaths(), selectedBefore);
         QTest::keyClick(window, Qt::Key_Left, Qt::ControlModifier);
-        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QCOMPARE(pane->property("currentIndex").toInt(),
+                 mode == QStringLiteral("grid") ? rowAfterDown - 1 : rowAfterDown);
         QCOMPARE(backend.path(), subPath);
+        QCOMPARE(backend.folder()->selectedPaths(), selectedBefore);
         QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
         QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
         QCOMPARE(backend.path(), subPath);
+        QCOMPARE(backend.folder()->selectedPaths(), selectedBefore);
 
         // Alt+Left goes back, Alt+Right goes forward, and Alt+Up goes up.
         QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
@@ -5613,6 +6907,237 @@ private slots:
         QTRY_COMPARE(backend.path(), subPath);
         QTest::keyClick(window, Qt::Key_Up, Qt::AltModifier);
         QTRY_COMPARE(backend.path(), home.path());
+    }
+
+    void ctrlSpaceAddsTheCursorsItem_data()
+    {
+        QTest::addColumn<QString>("viewType");
+        QTest::newRow("columns") << QStringLiteral("FolderColumns");
+        QTest::newRow("list") << QStringLiteral("FolderList");
+        QTest::newRow("grid") << QStringLiteral("FolderGrid");
+    }
+
+    void ctrlSpaceAddsTheCursorsItem()
+    {
+        // Picking items that aren't next to each other from the keyboard:
+        // Ctrl+arrows move the cursor alone and Ctrl+Space adds or removes
+        // the item under it (#248).
+        QFETCH(QString, viewType);
+        QTemporaryDir home;
+        for (int i = 0; i < 6; ++i)
+            write(home.filePath(QString("file-%1.txt").arg(i)), "x");
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        QTRY_COMPARE(backend.folder()->rowCount(), 6);
+
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QmlTestHost host(&thumbnails);
+        host.setContextProperty("backend", &backend);
+        host.setContextProperty("theme", &theme);
+        host.setContextProperty("fileOps", &fileOps);
+        host.setContextProperty("translator", &translator);
+        host.setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+
+        // One item a row in the grid too, so ↓ is the next item in every view.
+        QVERIFY2(host.loadData(QString(R"(
+            import QtQuick
+            Window {
+                width: viewWidth; height: 480; visible: true
+                readonly property int viewWidth: "%1" === "FolderGrid" ? 200 : 720
+                property alias cursor: folderView.currentIndex
+                %1 {
+                    id: folderView
+                    anchors.fill: parent
+                    Component.onCompleted: focusView()
+                }
+                function selectRow(row) { folderView.select(row, false) }
+            }
+        )").arg(viewType).toUtf8(), QUrl::fromLocalFile(sourceFolder() + "/CtrlSpaceTest.qml"), true),
+                 qPrintable(host.lastError));
+        QObject *root = host.root.get();
+        QQuickWindow *window = host.window;
+        FolderModel *folder = backend.folder();
+        auto names = [folder] {
+            QStringList list;
+            for (const QString &path : folder->selectedPaths())
+                list << QFileInfo(path).fileName();
+            list.sort();
+            return list;
+        };
+
+        QVERIFY(QMetaObject::invokeMethod(root, "selectRow", Q_ARG(QVariant, 0)));
+        QCOMPARE(names(), QStringList({"file-0.txt"}));
+
+        // Two down with Ctrl: the cursor moves, the selection doesn't.
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 2);
+        QCOMPARE(names(), QStringList({"file-0.txt"}));
+
+        // Ctrl+Space adds the cursor's item to the selection.
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(names(), QStringList({"file-0.txt", "file-2.txt"}));
+
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(names(), QStringList({"file-0.txt", "file-2.txt", "file-4.txt"}));
+
+        // Again on the same item takes it out.
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(names(), QStringList({"file-0.txt", "file-2.txt"}));
+
+        // Ctrl+↓ past the last item stays put.
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 5);
+        QCOMPARE(names(), QStringList({"file-0.txt", "file-2.txt"}));
+
+        // A plain arrow goes back to selecting what the cursor lands on.
+        QTest::keyClick(window, Qt::Key_Up);
+        QCOMPARE(root->property("cursor").toInt(), 4);
+        QCOMPARE(names(), QStringList({"file-4.txt"}));
+
+        // Ctrl+Space sets the Shift-range anchor to the cursor's item.
+        QVERIFY(QMetaObject::invokeMethod(root, "selectRow", Q_ARG(QVariant, 0)));
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(names(), QStringList({"file-0.txt", "file-2.txt"}));
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(root->property("cursor").toInt(), 3);
+        QCOMPARE(names(), QStringList({"file-2.txt", "file-3.txt"}));
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
+    }
+
+    void ctrlArrowsMoveHorizontallyInMultiColumnGrid()
+    {
+        QTemporaryDir home;
+        for (int i = 0; i < 8; ++i)
+            write(home.filePath(QString("item-%1.txt").arg(i)), "x");
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        QTRY_COMPARE(backend.folder()->rowCount(), 8);
+
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QmlTestHost host(&thumbnails);
+        host.setContextProperty("backend", &backend);
+        host.setContextProperty("theme", &theme);
+        host.setContextProperty("fileOps", &fileOps);
+        host.setContextProperty("translator", &translator);
+        host.setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+
+        QVERIFY2(host.loadData(R"(
+            import QtQuick
+            Window {
+                width: 720; height: 480; visible: true
+                property alias cursor: grid.currentIndex
+                property alias columns: grid.columns
+                FolderGrid {
+                    id: grid
+                    anchors.fill: parent
+                    Component.onCompleted: focusView()
+                }
+                function selectRow(row) { grid.select(row, false) }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/MultiColumnGridCtrlArrowsTest.qml"), true),
+                 qPrintable(host.lastError));
+        QObject *root = host.root.get();
+        QQuickWindow *window = host.window;
+        FolderModel *folder = backend.folder();
+        QVERIFY(root->property("columns").toInt() > 1);
+
+        auto names = [folder] {
+            QStringList list;
+            for (const QString &path : folder->selectedPaths())
+                list << QFileInfo(path).fileName();
+            list.sort();
+            return list;
+        };
+
+        QVERIFY(QMetaObject::invokeMethod(root, "selectRow", Q_ARG(QVariant, 0)));
+        QCOMPARE(names(), QStringList({"item-0.txt"}));
+
+        // Ctrl+Right steps across columns without changing the selection.
+        QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 2);
+        QCOMPARE(names(), QStringList({"item-0.txt"}));
+
+        // Ctrl+Space adds item 2; Ctrl+Left steps back without changing the selection.
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QCOMPARE(names(), QStringList({"item-0.txt", "item-2.txt"}));
+        QTest::keyClick(window, Qt::Key_Left, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 1);
+        QCOMPARE(names(), QStringList({"item-0.txt", "item-2.txt"}));
+        QTest::keyClick(window, Qt::Key_Left, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 0);
+        // Ctrl+Left at index 0 stays put.
+        QTest::keyClick(window, Qt::Key_Left, Qt::ControlModifier);
+        QCOMPARE(root->property("cursor").toInt(), 0);
+        QCOMPARE(names(), QStringList({"item-0.txt", "item-2.txt"}));
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
+    }
+
+    void pluginTileShowsCursorFrame()
+    {
+        QTemporaryDir home;
+        Backend backend(home.path());
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QmlTestHost host(&thumbnails);
+        host.setContextProperty("backend", &backend);
+        host.setContextProperty("theme", &theme);
+        host.setContextProperty("fileOps", &fileOps);
+        host.setContextProperty("translator", &translator);
+
+        QVERIFY2(host.loadData(R"(
+            import QtQuick
+            Window {
+                width: 240; height: 240; visible: true
+                property alias tileCurrent: tile.current
+                property alias tileCursor: tile.cursor
+                FileTile {
+                    id: tile
+                    objectName: "pluginTile"
+                    anchors.fill: parent
+                    index: 0; name: "peer"; path: "plugin:tailnet/peer"
+                    isDir: false; kind: "item"; mime: ""; extension: "100.64.0.1"
+                    itemCount: 0; icon: "file"; size: 0; modified: new Date(0)
+                    selected: false; current: false; cursor: false
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/PluginTileCursorFrameTest.qml"), true),
+                 qPrintable(host.lastError));
+
+        auto *tile = host.root->findChild<QQuickItem *>("pluginTile");
+        QVERIFY(tile);
+        auto *frame = tile->findChild<QQuickItem *>("selectionFrame");
+        QVERIFY(frame);
+        QVERIFY(!frame->isVisible());
+
+        // Keyboard cursor on an unselected plugin tile shows the thin accent frame.
+        host.root->setProperty("tileCursor", true);
+        QVERIFY(frame->isVisible());
+        QCOMPARE(frame->width(), 82.0);
+        QCOMPARE(frame->height(), 82.0);
+
+        // Selecting the plugin tile clears cursor and hides the frame.
+        host.root->setProperty("tileCurrent", true);
+        host.root->setProperty("tileCursor", false);
+        QVERIFY(!frame->isVisible());
+        QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
     }
 
     void pathBarSpacerAndSidebarFooterMargin()
@@ -5682,25 +7207,30 @@ private slots:
         auto *sidebar = window->findChild<QQuickItem *>("sidebar");
         QVERIFY(bar && sidebar);
 
-        // 1. PathBar: no dead right-side spacer when closable is false.
+        // 1. PathBar: no dead right-side spacer when closable is false; back/forward
+        // sit flush against the right margin and crumbsFlick stretches right up to them.
         QQuickItem *crumbsFlick = findVisibleItem(bar, [](QQuickItem *it) {
             return it->inherits("QQuickFlickable");
         });
-        QVERIFY(crumbsFlick);
+        QQuickItem *backBtn = bar->findChild<QQuickItem *>("backButton");
+        QQuickItem *forwardBtn = bar->findChild<QQuickItem *>("forwardButton");
+        QVERIFY(crumbsFlick && backBtn && forwardBtn);
         const qreal nonClosableRight = crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x();
-        QCOMPARE(nonClosableRight, bar->width() - 20.0);
+        QCOMPARE(forwardBtn->mapToItem(bar, QPointF(forwardBtn->width(), 0)).x(), bar->width() - 14.0);
+        QVERIFY(backBtn->mapToItem(bar, QPointF(0, 0)).x() > nonClosableRight);
 
         bar->setProperty("closable", true);
         QQuickItem *closeBtn = findChildProp(bar, "glyph", QStringLiteral("close"));
         QVERIFY(closeBtn);
         QTRY_VERIFY(closeBtn->isVisible());
         QTRY_COMPARE(closeBtn->mapToItem(bar, QPointF(0, 0)).x()
-                     - crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x(), 24.0);
+                     - forwardBtn->mapToItem(bar, QPointF(forwardBtn->width(), 0)).x(), 22.0);
         const qreal closableRight = crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x();
         QVERIFY(nonClosableRight > closableRight);
 
         bar->setProperty("closable", false);
-        QTRY_COMPARE(crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x(), bar->width() - 20.0);
+        QTRY_COMPARE(forwardBtn->mapToItem(bar, QPointF(forwardBtn->width(), 0)).x(), bar->width() - 14.0);
+        QTRY_COMPARE(crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x(), nonClosableRight);
 
         // 2. Sidebar: flickable bottom margin binds directly to the footer ViewButtons height.
         QQuickItem *sidebarFlick = findVisibleItem(sidebar, [](QQuickItem *it) {
@@ -5725,6 +7255,112 @@ private slots:
         QCOMPARE(sidebarFlick->height(), sidebar->height());
 
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
+    }
+
+    // The path bar's back and forward buttons go through the history, as
+    // Alt+← and Alt+→ do, and are greyed out with nowhere to go.
+    void pathBarBackAndForwardButtons()
+    {
+        {
+            QTemporaryDir home;
+            QVERIFY(QDir(home.path()).mkpath("one/two"));
+            const auto configEnv = envGuard("XDG_CONFIG_HOME", home.path());
+            QVERIFY(QDir(home.path()).mkpath("omarchy"));
+            const QString shellPath = home.filePath("omarchy/shell.toml");
+            write(shellPath, "[font]\nbase-size = 12\n");
+            Backend backend(home.path());
+            Theme theme(home.filePath("theme"));
+            theme.followSystemFont();
+            QCOMPARE(theme.textScale(), 1.0);
+            Translator translator(home.filePath("language"), home.path());
+            FileOps fileOps;
+
+            QmlTestHost host;
+            host.setContextProperty("fileOps", &fileOps);
+            host.setContextProperty("theme", &theme);
+            host.setContextProperty("translator", &translator);
+            host.setContextProperty("backend", &backend);
+            QVERIFY2(host.loadData(R"qml(
+                import QtQuick
+                Window {
+                    width: 600; height: 200; visible: true
+                    PathBar { objectName: "bar"; width: 600 }
+                }
+            )qml", QUrl("qrc:/FolioUI/PathBarHistoryTest.qml")), qPrintable(host.lastError));
+            QQuickWindow *window = host.window;
+            QVERIFY(window);
+            auto *bar = window->findChild<QQuickItem *>("bar");
+            auto *back = window->findChild<QQuickItem *>("backButton");
+            auto *forward = window->findChild<QQuickItem *>("forwardButton");
+            QQuickItem *crumbsFlick = findVisibleItem(bar, [](QQuickItem *it) {
+                return it->inherits("QQuickFlickable");
+            });
+            QVERIFY(bar && back && forward && crumbsFlick);
+            QVERIFY(back->mapToItem(bar, QPointF(0, 0)).x()
+                    > crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x());
+            QVERIFY(forward->mapToItem(bar, QPointF(0, 0)).x()
+                    > back->mapToItem(bar, QPointF(0, 0)).x());
+            const auto click = [&](QQuickItem *button) {
+                QTest::mouseClick(window, Qt::LeftButton, {},
+                                  button->mapToScene(QPointF(button->width() / 2, button->height() / 2)).toPoint());
+            };
+
+            backend.navigate(home.path());
+            QVERIFY(!back->isEnabled());
+            QVERIFY(!forward->isEnabled());
+            backend.navigate(home.filePath("one"));
+            backend.navigate(home.filePath("one/two"));
+            QTRY_VERIFY(back->isEnabled());
+            QVERIFY(!forward->isEnabled());
+
+            // Clicking back while editing the path closes the text field first.
+            QMetaObject::invokeMethod(bar, "editPath");
+            QVERIFY(bar->property("editing").toBool());
+            click(back);
+            QTRY_COMPARE(backend.path(), home.filePath("one"));
+            QVERIFY(!bar->property("editing").toBool());
+            QVERIFY(forward->isEnabled());
+            click(back);
+            QTRY_COMPARE(backend.path(), home.path());
+            QVERIFY(!back->isEnabled());
+            click(forward);
+            QTRY_COMPARE(backend.path(), home.filePath("one"));
+            QVERIFY(back->isEnabled());
+
+            // Narrow closable pane at 2x textScale hides back/forward so close stays inside the bar.
+            bar->setProperty("closable", true);
+            bar->setProperty("width", 200);
+            QTRY_VERIFY(back->isVisible());
+            const QString tmpShell = home.filePath("omarchy/shell.tmp");
+            write(tmpShell, "[font]\nbase-size = 24\n");
+            QCOMPARE(::rename(QFile::encodeName(tmpShell).constData(), QFile::encodeName(shellPath).constData()), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 2.0, 2000);
+            bar->setProperty("width", 169);
+            QTRY_VERIFY(!back->isVisible());
+            QVERIFY(!forward->isVisible());
+            QQuickItem *closeBtn = findChildProp(bar, "glyph", QStringLiteral("close"));
+            QVERIFY(closeBtn && closeBtn->isVisible());
+            QTRY_COMPARE(closeBtn->width(), 72.0);
+            QTRY_VERIFY(closeBtn->mapToItem(bar, QPointF(closeBtn->width(), 0)).x() <= bar->width());
+            QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
+        }
+
+        // Clicking back in an inactive split pane activates that pane too.
+        QTemporaryDir splitHome;
+        QVERIFY(QDir(splitHome.path()).mkpath("sub"));
+        write(splitHome.filePath("a.txt"), "a");
+        FolioWindowFixture f(splitHome.path(), splitHome.path(), QStringLiteral("list"), QSize(1100, 640), 2, 200);
+        QVERIFY(f.ready);
+        f.rightBackend->navigate(splitHome.filePath("sub"));
+        QTRY_COMPARE(f.rightBackend->path(), splitHome.filePath("sub"));
+        QMetaObject::invokeMethod(f.leftPane, "focusView");
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
+
+        auto *rightBack = f.rightPane->findChild<QQuickItem *>("backButton");
+        QVERIFY(rightBack && rightBack->isVisible() && rightBack->isEnabled());
+        clickItem(f.window, rightBack);
+        QTRY_COMPARE(f.rightBackend->path(), splitHome.path());
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.rightPane);
     }
 
     void folioMenuWrapsAroundAtTopAndBottom()
@@ -5843,6 +7479,810 @@ private slots:
 
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
         QVERIFY2(scrollHost.warnings.isEmpty(), qPrintable(scrollHost.warnings.join("\n")));
+    }
+
+    void columnsStayStationaryOnClicksAndEmptySpaceDeselect_data()
+    {
+        QTest::addColumn<bool>("mirrored");
+        QTest::newRow("ltr") << false;
+        QTest::newRow("rtl") << true;
+    }
+
+    void columnsStayStationaryOnClicksAndEmptySpaceDeselect()
+    {
+        QFETCH(bool, mirrored);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString dirA = home.filePath("a");
+        const QString dirB = home.filePath("a/b");
+        const QString dirC = home.filePath("a/b/c");
+        QVERIFY(QDir(home.path()).mkpath("a/b/c/sub"));
+        write(home.filePath("a/in-a.txt"), "a");
+        write(home.filePath("a/b/note.txt"), "hello");
+        write(home.filePath("a/b/c/leaf.txt"), "leaf");
+
+        Backend backend(home.path());
+        backend.navigate(dirB);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+
+        QTemporaryDir cfgDir;
+        const auto configEnv = envGuard("XDG_CONFIG_HOME", cfgDir.path());
+        QDir(cfgDir.path()).mkpath("omarchy");
+        const QString shellPath = cfgDir.filePath("omarchy/shell.toml");
+        write(shellPath, "[font]\nbase-size = 12\n");
+        Theme theme(home.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), 1.0);
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", home.path()}});
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                property bool mirrored
+                width: 769; height: 500; visible: true
+                property alias cursor: columns.currentIndex
+                QtObject {
+                    id: mockPane
+                    readonly property var current: columns.selected
+                    readonly property bool inTrash: false
+                    readonly property int currentIndex: columns.currentIndex
+                    readonly property var paneBackend: backend
+                    readonly property var paneFileOps: QtObject {
+                        signal modesChanged(var paths)
+                        function appsFor() { return [] }
+                        function defaultAppName() { return "" }
+                    }
+                }
+                Item {
+                    anchors.fill: parent
+                    LayoutMirroring.enabled: win.mirrored
+                    LayoutMirroring.childrenInherit: true
+                    FolderColumns {
+                        id: columns
+                        objectName: "columns"
+                        anchors.fill: parent
+                        detailsPane: mockPane
+                    }
+                }
+                Connections {
+                    target: backend.folder
+                    function onLoaded() {
+                        const pending = backend.takeSelection()
+                        if (pending)
+                            columns.select(backend.folder.indexOf(pending), false)
+                    }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnsStationaryTest.qml"));
+        std::unique_ptr<QObject> root(component.createWithInitialProperties({{"mirrored", mirrored}}));
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *columns = window->findChild<QQuickItem *>("columns");
+        QVERIFY(columns);
+
+        const auto findList = [&](const QString &path) -> QQuickItem * {
+            QQuickItem *found = nullptr;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+                if (found)
+                    return;
+                if (item->inherits("QQuickListView")) {
+                    auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                    if (model && model->path() == path) {
+                        found = item;
+                        return;
+                    }
+                }
+                for (QQuickItem *child : item->childItems())
+                    walk(child);
+            };
+            walk(columns);
+            return found;
+        };
+        const auto findRow = [&](QQuickItem *list, const QString &path) -> QQuickItem * {
+            return findVisibleItem(list, [&](QQuickItem *item) {
+                return item->property("path").toString() == path && item->height() > 0;
+            });
+        };
+        const auto xInColumns = [&](QQuickItem *item) {
+            return item->mapToItem(columns, QPointF(0, 0)).x();
+        };
+        const auto detailsItem = [&]() -> QQuickItem * {
+            return columns->property("details").value<QQuickItem *>();
+        };
+
+        // 1. Half-screen tiled viewport (769 px): alternating between folder,
+        // file, and clicking empty space below the rows must keep `here`
+        // completely stationary (never jumping sideways or sliding ancestors in).
+        QQuickItem *here = findList(dirB);
+        QVERIFY(here);
+        QQuickItem *folderRow = nullptr;
+        QQuickItem *fileRow = nullptr;
+        QTRY_VERIFY((folderRow = findRow(here, dirC)) != nullptr);
+        QTRY_VERIFY((fileRow = findRow(here, home.filePath("a/b/note.txt"))) != nullptr);
+
+        clickItem(window, folderRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirC}));
+        QTRY_VERIFY(!detailsItem());
+        const qreal anchoredX = xInColumns(here);
+
+        clickItem(window, fileRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a/b/note.txt")}));
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(xInColumns(here), anchoredX);
+
+        clickItem(window, folderRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirC}));
+        QTRY_VERIFY(!detailsItem());
+        QCOMPARE(xInColumns(here), anchoredX);
+
+        // Clicking empty space below the files deselects without acting like a
+        // back button (no horizontal shift, ancestor stays off-screen).
+        const QPoint emptyPt = here->mapToScene(QPointF(here->width() / 2, here->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, emptyPt);
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(backend.folder()->selectedCount(), 0);
+        QCOMPARE(backend.path(), dirB);
+        QTRY_VERIFY(!detailsItem());
+        QCOMPARE(xInColumns(here), anchoredX);
+
+        // Clicking a file again from empty selection also keeps `here` still.
+        clickItem(window, fileRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a/b/note.txt")}));
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(xInColumns(here), anchoredX);
+
+        // 2. Wide viewport (1089 px) 3 levels deep (home/a/b/c): `home` is
+        // scrolled past so `a`, `b`, `c` + right slot fit cleanly. Alternating
+        // folder/file/empty space in `c` keeps `c` still, and clicking a file
+        // in visible ancestor `a` keeps `a` where it was clicked.
+        window->resize(1089, 500);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QQuickItem *cSubRow = nullptr;
+        QQuickItem *cLeafRow = nullptr;
+        QTRY_VERIFY((cSubRow = findRow(here, home.filePath("a/b/c/sub"))) != nullptr);
+        QTRY_VERIFY((cLeafRow = findRow(here, home.filePath("a/b/c/leaf.txt"))) != nullptr);
+
+        clickItem(window, cSubRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a/b/c/sub")}));
+        const qreal deepX = xInColumns(here);
+
+        clickItem(window, cLeafRow);
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(xInColumns(here), deepX);
+
+        const QPoint deepEmptyPt = here->mapToScene(QPointF(here->width() / 2, here->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, deepEmptyPt);
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(backend.folder()->selectedCount(), 0);
+        QCOMPARE(xInColumns(here), deepX);
+
+        // Clicking `in-a.txt` in visible ancestor `a` keeps `a` at the same x
+        // instead of sliding `home` back in, and PreviewPane fills the full
+        // remaining width edge-to-edge (no blank gap).
+        QQuickItem *ancA = nullptr;
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QQuickItem *inARow = nullptr;
+        QTRY_VERIFY((inARow = findRow(ancA, home.filePath("a/in-a.txt"))) != nullptr);
+        const qreal ancAX = xInColumns(ancA);
+        clickItem(window, inARow);
+        QTRY_COMPARE(backend.path(), dirA);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({home.filePath("a/in-a.txt")}));
+        QTRY_VERIFY((here = findList(dirA)) != nullptr);
+        QCOMPARE(xInColumns(here), ancAX);
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(detailsItem()->width(), 1089.0 - 261.0);
+
+        // 3. Scroll-left, scroll-right, then empty-space deselect keeps `here` still,
+        // and a horizontal wheel notch toward older ancestors after deselecting
+        // animates cleanly without KineticScroll stopping early (LTR and RTL).
+        window->resize(769, 500);
+        backend.navigate(dirB);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        QTRY_VERIFY((here = findList(dirB)) != nullptr);
+        QQuickItem *flick = findVisibleItem(columns, [](QQuickItem *item) {
+            return item->property("contentX").isValid() && item->property("contentWidth").isValid()
+                   && !item->inherits("QQuickListView");
+        });
+        QVERIFY(flick);
+        QTRY_VERIFY((fileRow = findRow(here, home.filePath("a/b/note.txt"))) != nullptr);
+        clickItem(window, fileRow);
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        const qreal beforeScrollX = xInColumns(here);
+
+        // Scroll left toward oldest ancestor, then back right to `here`, then deselect.
+        const qreal oldestX = mirrored ? flick->property("contentWidth").toReal() - flick->width() : 0.0;
+        const qreal newestX = mirrored ? 0.0 : flick->property("contentWidth").toReal() - flick->width();
+        flick->setProperty("contentX", oldestX);
+        QCoreApplication::processEvents();
+        flick->setProperty("contentX", newestX);
+        QCoreApplication::processEvents();
+        const QPoint emptyPt2 = here->mapToScene(QPointF(here->width() / 2, here->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, emptyPt2);
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(xInColumns(here), beforeScrollX);
+
+        // Wheel scroll toward older ancestors after deselecting moves at least one
+        // notch's distance (~120 px) instead of being cancelled on frame 1 in RTL.
+        const qreal startContentX = flick->property("contentX").toReal();
+        const QPointF wheelPos(columns->width() / 2, columns->height() / 2);
+        const QPoint angleDelta = mirrored ? QPoint(-120, 0) : QPoint(120, 0);
+        QWheelEvent wheel(wheelPos, window->mapToGlobal(wheelPos), QPoint(), angleDelta,
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &wheel);
+        QTRY_VERIFY2(qAbs(flick->property("contentX").toReal() - startContentX) >= 80.0,
+                     qPrintable(QString("wheel moved only %1 px").arg(qAbs(flick->property("contentX").toReal() - startContentX))));
+
+        // 4. Live textScale increase widens ancestors and keeps `here` fully visible.
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        write(shellPath, "[font]\nbase-size = 18\n");
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.5, 2000);
+        QTRY_VERIFY2(xInColumns(here) >= -0.5 && xInColumns(here) + here->width() <= columns->width() + 0.5,
+                     qPrintable(QString("scaled: here=[%1,%2] in [0,%3]")
+                                    .arg(xInColumns(here)).arg(xInColumns(here) + here->width()).arg(columns->width())));
+    }
+
+    void columnAncestorFolderAndEmptySpaceClicks_data()
+    {
+        QTest::addColumn<bool>("mirrored");
+        QTest::newRow("ltr") << false;
+        QTest::newRow("rtl") << true;
+    }
+
+    void columnAncestorFolderAndEmptySpaceClicks()
+    {
+        QFETCH(bool, mirrored);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString dirA = home.filePath("a");
+        const QString dirB = home.filePath("a/b");
+        const QString dirC = home.filePath("a/b/c");
+        const QString dirSub = home.filePath("a/b/c/sub");
+        const QString dirEmpty = home.filePath("a/b/c/empty");
+        QVERIFY(QDir().mkpath(dirSub));
+        QVERIFY(QDir().mkpath(dirEmpty));
+        write(home.filePath("root.txt"), "r");
+        write(home.filePath("a/in-a.txt"), "a");
+        write(home.filePath("a/b/note.txt"), "b");
+        write(home.filePath("a/b/c/leaf.txt"), "c");
+        write(home.filePath("a/b/c/sub/deep.txt"), "d");
+
+        Theme theme(home.filePath("theme"));
+        Translator translator(home.filePath("language"), home.path());
+        FileOps fileOps;
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        Backend backend(home.path());
+        backend.setFileOps(&fileOps);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", home.path()}});
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                width: 1089
+                height: 500
+                visible: true
+                property bool mirrored: false
+                property bool cursorLetGo: false
+                property string loadedPath: ""
+                readonly property int cursor: columns.currentIndex
+                QtObject {
+                    id: mockPane
+                    readonly property var paneBackend: backend
+                    readonly property var current: columns.selected
+                    readonly property bool inTrash: false
+                    readonly property bool inView: false
+                    readonly property var paneFileOps: QtObject {
+                        signal modesChanged(var paths)
+                        function appsFor() { return [] }
+                        function defaultAppName() { return "" }
+                    }
+                }
+                Item {
+                    anchors.fill: parent
+                    LayoutMirroring.enabled: win.mirrored
+                    LayoutMirroring.childrenInherit: true
+                    FolderColumns {
+                        id: columns
+                        objectName: "columns"
+                        anchors.fill: parent
+                        detailsPane: mockPane
+                        onCursorLetGo: win.cursorLetGo = true
+                    }
+                }
+                Connections {
+                    target: backend.folder
+                    function onLoaded() {
+                        const leaveUnselected = backend.leaveUnselected()
+                        const pending = backend.takeSelection()
+                        const same = backend.folder.path === win.loadedPath
+                        win.loadedPath = backend.folder.path
+                        if (pending || !same)
+                            win.cursorLetGo = false
+                        if (leaveUnselected && !same) {
+                            backend.folder.selectOnly(-1)
+                            columns.letGo()
+                        } else if (pending) {
+                            columns.select(backend.folder.indexOf(pending), false)
+                        } else if (!same) {
+                            columns.select(-1, false)
+                        } else if (!win.cursorLetGo) {
+                            columns.select(Math.min(columns.currentIndex, backend.folder.count - 1), true)
+                        }
+                    }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnClicksTest.qml"));
+        std::unique_ptr<QObject> root(component.createWithInitialProperties({{"mirrored", mirrored}}));
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *columns = window->findChild<QQuickItem *>("columns");
+        QVERIFY(columns);
+
+        const auto findList = [&](const QString &path) -> QQuickItem * {
+            QQuickItem *found = nullptr;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+                if (found)
+                    return;
+                if (item->inherits("QQuickListView") && item->isVisible()) {
+                    auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                    if (model && model->path() == path) {
+                        found = item;
+                        return;
+                    }
+                }
+                for (QQuickItem *child : item->childItems())
+                    walk(child);
+            };
+            walk(columns);
+            return found;
+        };
+        const auto findRow = [&](QQuickItem *list, const QString &path) -> QQuickItem * {
+            return findVisibleItem(list, [&](QQuickItem *item) {
+                return item->property("path").toString() == path && item->height() > 0;
+            });
+        };
+        const auto xInColumns = [&](QQuickItem *item) {
+            return item->mapToItem(columns, QPointF(0, 0)).x();
+        };
+        const auto detailsItem = [&]() -> QQuickItem * {
+            return columns->property("details").value<QQuickItem *>();
+        };
+
+        // 1. Single-clicking a folder in an ancestor column selects it there
+        // and opens its contents in `inside` (nothing selected, no cascade),
+        // keeping that ancestor column stationary in both LTR and RTL.
+        QQuickItem *ancA = nullptr;
+        QQuickItem *ancB = nullptr;
+        QQuickItem *here = nullptr;
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((ancB = findList(dirB)) != nullptr);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QQuickItem *bInA = nullptr;
+        QTRY_VERIFY((bInA = findRow(ancA, dirB)) != nullptr);
+        const qreal ancAX = xInColumns(ancA);
+
+        clickItem(window, bInA);
+        QTRY_COMPARE(backend.path(), dirA);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirB}));
+        QTRY_VERIFY((here = findList(dirA)) != nullptr);
+        QCOMPARE(xInColumns(here), ancAX);
+        QQuickItem *insideB = nullptr;
+        QTRY_VERIFY((insideB = findList(dirB)) != nullptr);
+        QVERIFY(!detailsItem());
+        QVERIFY(!findList(dirC));
+
+        // 2. Clicking empty space below the rows in `inside` focuses `dirB`
+        // with no selection, keeps it stationary, and stays unselected after an explicit reload.
+        const qreal insideBX = xInColumns(insideB);
+        const QPoint insideEmpty = insideB->mapToScene(QPointF(insideB->width() / 2, insideB->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, insideEmpty);
+        QTRY_COMPARE(backend.path(), dirB);
+        QTRY_VERIFY(!backend.folder()->loading());
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(backend.folder()->selectedCount(), 0);
+        QTRY_VERIFY((here = findList(dirB)) != nullptr);
+        QCOMPARE(xInColumns(here), insideBX);
+        QVERIFY(!findList(dirC));
+        QVERIFY(!detailsItem());
+        {
+            QSignalSpy reloaded(backend.folder(), &FolderModel::loaded);
+            backend.folder()->reload();
+            QTRY_VERIFY(!reloaded.isEmpty());
+            QTRY_VERIFY(!backend.folder()->loading());
+            QCOMPARE(root->property("cursor").toInt(), -1);
+            QCOMPARE(backend.folder()->selectedCount(), 0);
+        }
+
+        // 3. Double-clicking a folder in `inside` selects it then enters it (row 0 selected).
+        QQuickItem *cRow = nullptr;
+        QTRY_VERIFY((cRow = findRow(here, dirC)) != nullptr);
+        clickItem(window, cRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirC}));
+        QQuickItem *insideC = nullptr;
+        QTRY_VERIFY((insideC = findList(dirC)) != nullptr);
+        QQuickItem *subInC = nullptr;
+        QTRY_VERIFY((subInC = findRow(insideC, dirSub)) != nullptr);
+        const QPoint subCenter = subInC->mapToScene(QPointF(subInC->width() / 2, subInC->height() / 2)).toPoint();
+        QTest::mouseDClick(window, Qt::LeftButton, {}, subCenter);
+        QTRY_COMPARE(backend.path(), dirSub);
+        QTRY_COMPARE(backend.folder()->rowCount(), 1);
+        QTRY_COMPARE(root->property("cursor").toInt(), 0);
+
+        // 4. Clicking empty space in an ancestor column (even when contentWidth
+        // shrinks during navigation in RTL) focuses that ancestor with no
+        // selection and keeps it stationary in both LTR and RTL.
+        window->resize(769, 500);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QQuickItem *subInHere = nullptr;
+        QTRY_VERIFY((subInHere = findRow(here, dirSub)) != nullptr);
+        clickItem(window, subInHere);
+        QTRY_VERIFY(findList(dirSub) != nullptr);
+        // Scroll so `ancA` sits at the leading edge while `row.width` (5 cols,
+        // ~1304 px) exceeds `from + flick.width` (~1030 px), forcing
+        // `contentWidth` to shrink when clicking empty space in `ancA`.
+        QQuickItem *flick = findVisibleItem(columns, [](QQuickItem *item) {
+            return item->property("contentX").isValid() && item->property("contentWidth").isValid()
+                   && !item->inherits("QQuickListView");
+        });
+        QVERIFY(flick);
+        const qreal ancAFrom = 261.0;
+        const qreal most = qMax(0.0, flick->property("contentWidth").toReal() - flick->width());
+        flick->setProperty("contentX", mirrored ? most - ancAFrom : ancAFrom);
+        QCoreApplication::processEvents();
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        const qreal ancAXDeep = xInColumns(ancA);
+        QVERIFY(ancAXDeep >= 0.0 && ancAXDeep + ancA->width() <= columns->width());
+        const QPoint ancAEmpty = ancA->mapToScene(QPointF(ancA->width() / 2, ancA->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, ancAEmpty);
+        QTRY_COMPARE(backend.path(), dirA);
+        QTRY_VERIFY(!backend.folder()->loading());
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(backend.folder()->selectedCount(), 0);
+        QTRY_VERIFY((here = findList(dirA)) != nullptr);
+        QCOMPARE(xInColumns(here), ancAXDeep);
+        QVERIFY(!findList(dirB));
+        QVERIFY(!findList(dirC));
+        QVERIFY(!detailsItem());
+
+        // 5. Double-clicking a folder in an ancestor column selects then enters it.
+        window->resize(1089, 500);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((bInA = findRow(ancA, dirB)) != nullptr);
+        const QPoint bCenter = bInA->mapToScene(QPointF(bInA->width() / 2, bInA->height() / 2)).toPoint();
+        QTest::mouseDClick(window, Qt::LeftButton, {}, bCenter);
+        QTRY_COMPARE(backend.path(), dirB);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        QTRY_COMPARE(root->property("cursor").toInt(), 0);
+
+        // 6. Clicking empty space in an empty `inside` column focuses that empty folder.
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QQuickItem *emptyRow = nullptr;
+        QTRY_VERIFY((emptyRow = findRow(here, dirEmpty)) != nullptr);
+        clickItem(window, emptyRow);
+        QQuickItem *insideEmptyCol = nullptr;
+        QTRY_VERIFY((insideEmptyCol = findList(dirEmpty)) != nullptr);
+        const qreal emptyColX = xInColumns(insideEmptyCol);
+        const QPoint emptyColPt = insideEmptyCol->mapToScene(QPointF(insideEmptyCol->width() / 2, insideEmptyCol->height() / 2)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, emptyColPt);
+        QTRY_COMPARE(backend.path(), dirEmpty);
+        QTRY_VERIFY(!backend.folder()->loading());
+        QCOMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(backend.folder()->selectedCount(), 0);
+        QTRY_VERIFY((here = findList(dirEmpty)) != nullptr);
+        QCOMPARE(xInColumns(here), emptyColX);
+
+        // 7. No-op navigate(samePath, false) must not leak leaveUnselected to a later navigate().
+        backend.navigate(dirEmpty, false);
+        QVERIFY(!backend.leaveUnselected());
+        backend.navigate(dirB);
+        QTRY_COMPARE(backend.path(), dirB);
+        QTRY_COMPARE(root->property("cursor").toInt(), 0);
+
+        // 8. Two clicks at opposite ends of a promoted row within the double-click
+        // interval must NOT open the folder (must respect mouseDoubleClickDistance).
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((bInA = findRow(ancA, dirB)) != nullptr);
+        const QPoint bLeft = bInA->mapToScene(QPointF(20, bInA->height() / 2)).toPoint();
+        const QPoint bRight = bInA->mapToScene(QPointF(bInA->width() - 20, bInA->height() / 2)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, bLeft);
+        QTRY_COMPARE(backend.path(), dirA);
+        QTest::mouseClick(window, Qt::LeftButton, {}, bRight);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.path(), dirA);
+        QCOMPARE(backend.folder()->selectedPaths(), QStringList({dirB}));
+
+        // 9. Dragging that starts on empty space in `inside` must NOT navigate.
+        QTRY_VERIFY((insideB = findList(dirB)) != nullptr);
+        const QPoint dragStart = insideB->mapToScene(QPointF(insideB->width() / 2, insideB->height() - 40)).toPoint();
+        const QPoint dragEnd = insideB->mapToScene(QPointF(insideB->width() / 2, insideB->height() - 120)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, dragStart);
+        QTest::mouseMove(window, dragEnd);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, dragEnd);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.path(), dirA);
+        QCOMPARE(backend.folder()->selectedPaths(), QStringList({dirB}));
+
+        // 10. Double-clicking an ancestor folder when Tap 1 scrolls horizontally
+        // to reveal `inside` (narrow viewport) still opens that folder instead
+        // of selecting a child row that scrolled under the pointer.
+        window->resize(560, 500);
+        QTRY_COMPARE(flick->width(), 560.0);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        // Scroll so `ancA` sits on the trailing half of the narrow viewport where
+        // promoting it + revealing `inside` (`dirB`) has to scroll `ancA` toward
+        // the leading edge, moving `inside` under the pointer's screen position.
+        const qreal shiftedFrom = 0.0;
+        const qreal narrowMost = qMax(0.0, flick->property("contentWidth").toReal() - flick->width());
+        flick->setProperty("contentX", mirrored ? narrowMost - shiftedFrom : shiftedFrom);
+        QCoreApplication::processEvents();
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((bInA = findRow(ancA, dirB)) != nullptr);
+        const QPoint shiftedCenter = bInA->mapToScene(QPointF(bInA->width() / 2, bInA->height() / 2)).toPoint();
+        QVERIFY(shiftedCenter.x() >= 0 && shiftedCenter.x() < 560);
+        QTest::mouseDClick(window, Qt::LeftButton, {}, shiftedCenter);
+        QTRY_COMPARE(backend.path(), dirB);
+        QTRY_COMPARE(root->property("cursor").toInt(), 0);
+
+        // 11. Clicking empty space in a column whose folder was removed on disk
+        // preserves the current folder and selection.
+        window->resize(1089, 500);
+        QTRY_COMPARE(flick->width(), 1089.0);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QTRY_VERIFY((emptyRow = findRow(here, dirEmpty)) != nullptr);
+        clickItem(window, emptyRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirEmpty}));
+        QTRY_VERIFY((insideEmptyCol = findList(dirEmpty)) != nullptr);
+        QVERIFY(QDir(dirEmpty).removeRecursively());
+        const QPoint gonePt = insideEmptyCol->mapToScene(QPointF(insideEmptyCol->width() / 2, insideEmptyCol->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, gonePt);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.path(), dirC);
+        QCOMPARE(backend.folder()->selectedPaths(), QStringList({dirEmpty}));
+
+        // 12. User scrolling after promoting an ancestor item cancels any pending
+        // cross-column double-click so a click at the same spot does not open it.
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((bInA = findRow(ancA, dirB)) != nullptr);
+        const QPoint bSpot = bInA->mapToScene(QPointF(bInA->width() / 2, bInA->height() / 2)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, bSpot);
+        QTRY_COMPARE(backend.path(), dirA);
+        QTRY_VERIFY((here = findList(dirA)) != nullptr);
+        here->setProperty("contentY", 10.0);
+        QCoreApplication::processEvents();
+        QTest::mouseClick(window, Qt::LeftButton, {}, bSpot);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.path(), dirA);
+
+        // 13. Double-clicking an ancestor folder when promotion exposes blank
+        // viewport space under the pointer still opens that folder.
+        window->resize(700, 500);
+        QTRY_COMPARE(flick->width(), 700.0);
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        const qreal wideMost = qMax(0.0, flick->property("contentWidth").toReal() - flick->width());
+        flick->setProperty("contentX", mirrored ? wideMost : 0.0);
+        QCoreApplication::processEvents();
+        QTRY_VERIFY((ancB = findList(dirB)) != nullptr);
+        QQuickItem *cInB = nullptr;
+        QTRY_VERIFY((cInB = findRow(ancB, dirC)) != nullptr);
+        // Click the visible leading slice of `ancB` (around x ~ 562 in a 700 px
+        // viewport); promoting `ancB` moves `ancB` + `inside` to [0, 521], exposing
+        // blank viewport space at x ~ 562 for the second tap.
+        const qreal cInBLocalX = mirrored ? cInB->width() - 40.0 : 40.0;
+        const QPoint blankTapPt = cInB->mapToScene(QPointF(cInBLocalX, cInB->height() / 2)).toPoint();
+        QVERIFY(blankTapPt.x() >= 0 && blankTapPt.x() < 700);
+        // Send the two taps separately so we verify Tap 1 actually promoted `dirB`
+        // and shifted `row` away from `blankTapPt` into blank viewport space.
+        QTest::mouseClick(window, Qt::LeftButton, {}, blankTapPt);
+        QTRY_COMPARE(backend.path(), dirB);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirC}));
+        QTRY_VERIFY((here = findList(dirB)) != nullptr);
+        QTRY_VERIFY((insideC = findList(dirC)) != nullptr);
+        const qreal hereMinX = xInColumns(here);
+        const qreal hereMaxX = hereMinX + here->width();
+        const qreal insideMinX = xInColumns(insideC);
+        const qreal insideMaxX = insideMinX + insideC->width();
+        QVERIFY(blankTapPt.x() < qMin(hereMinX, insideMinX) || blankTapPt.x() >= qMax(hereMaxX, insideMaxX));
+        QTest::mouseClick(window, Qt::LeftButton, {}, blankTapPt);
+        QTRY_COMPARE(backend.path(), dirC);
+        QTRY_COMPARE(root->property("cursor").toInt(), 0);
+
+        // 14. Same-folder showFolder() clears any queued pending item selection.
+        backend.expectSelection(QStringLiteral("leaf.txt"));
+        backend.showFolder(dirC);
+        QCOMPARE(backend.takeSelection(), QString());
+
+        // 15. Placing the promoted item itself (even when positioning scrolls
+        // `here.contentY`) preserves a pending double-click, while selecting a
+        // different item cancels it.
+        const QString dirTall = home.filePath("tall");
+        const QString dirTallTarget = home.filePath("tall/z-target");
+        QVERIFY(QDir().mkpath(dirTallTarget));
+        for (int i = 0; i < 25; ++i)
+            write(home.filePath(QString("tall/file-%1.txt").arg(i, 2, 10, QLatin1Char('0'))), "x");
+        window->resize(1089, 320);
+        QTRY_COMPARE(flick->width(), 1089.0);
+        backend.navigate(dirTallTarget);
+        QTRY_VERIFY((here = findList(dirTallTarget)) != nullptr);
+        QQuickItem *ancTall = nullptr;
+        QTRY_VERIFY((ancTall = findList(dirTall)) != nullptr);
+        QQuickItem *targetInTall = nullptr;
+        QTRY_VERIFY((targetInTall = findRow(ancTall, dirTallTarget)) != nullptr);
+        const QPoint targetSpot = targetInTall->mapToScene(QPointF(targetInTall->width() / 2, targetInTall->height() / 2)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, targetSpot);
+        QTRY_COMPARE(backend.path(), dirTall);
+        QTRY_VERIFY((here = findList(dirTall)) != nullptr);
+        // Simulate an async load finishing and placing the promoted row (row 25),
+        // which scrolls `here.contentY` from 0 to bring the bottom row into view.
+        here->setProperty("contentY", 0.0);
+        // Re-arm lastPickedPath/Pos as pickItem() had before the async load resolved.
+        columns->setProperty("lastPickedPath", dirTallTarget);
+        columns->setProperty("lastPickedPos", QPointF(targetSpot));
+        QMetaObject::invokeMethod(columns, "select", Q_ARG(QVariant, backend.folder()->indexOf("z-target")), Q_ARG(QVariant, false));
+        QVERIFY(here->property("contentY").toReal() > 0.0);
+        QCOMPARE(columns->property("lastPickedPath").toString(), dirTallTarget);
+
+        // Selecting a different item (e.g. from an unrelated file op completing)
+        // must cancel the pending double-click.
+        QMetaObject::invokeMethod(columns, "select", Q_ARG(QVariant, 0), Q_ARG(QVariant, false));
+        QCOMPARE(columns->property("lastPickedPath").toString(), QString());
+    }
+
+    void columnsPreviewColumnDragSelect()
+    {
+        QTemporaryDir home, state;
+        QVERIFY(home.isValid() && state.isValid());
+        // Put `sub` on row 2 so its row index in `home` collides with `c.txt`
+        // (row 2) inside `sub`, catching any stale Shift-selection anchor reuse.
+        QVERIFY(QDir().mkpath(home.filePath("00_first")));
+        QVERIFY(QDir().mkpath(home.filePath("01_second")));
+        const QString sub = home.filePath("sub");
+        QVERIFY(QDir().mkpath(sub));
+        for (const char *name : {"a.txt", "b.txt", "c.txt", "d.txt"})
+            write(sub + "/" + name, name);
+
+        Translator translator;
+        Theme theme(state.filePath("theme"));
+        Places places(home.path());
+        Plugins plugins("en", {}, state.filePath("folio.conf"));
+        Thumbnails thumbnails(state.filePath("cache"), {state.filePath("none")});
+
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("plugins", &plugins);
+        Windows windows(&engine, &plugins, &places);
+        Backend *backend = windows.open(home.path());
+        QVERIFY(backend);
+        auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::topLevelWindows().last());
+        QVERIFY(window);
+        const auto close = qScopeGuard([&] { closeAndFlush(window); });
+        window->setProperty("viewMode", "columns");
+        window->resize(900, 500);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowFocused(window));
+        QTRY_VERIFY(window->property("settled").toBool());
+
+        QTRY_COMPARE(backend->folder()->rowCount(), 3);
+        // Move cursor to `sub` (row 2) so `home`'s Shift-selection anchor is 2.
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(backend->folder()->selectedPaths(), QStringList({sub}));
+
+        auto *pane = window->property("activePane").value<QQuickItem *>();
+        QVERIFY(pane);
+        const auto findList = [&](const QString &path) -> QQuickItem * {
+            for (QQuickItem *item : pane->findChildren<QQuickItem *>()) {
+                if (!item->inherits("QQuickListView") || !item->isVisible())
+                    continue;
+                const auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                if (model && model->path() == path)
+                    return item;
+            }
+            return nullptr;
+        };
+
+        // Preview column (`inside`) lists `sub`'s 4 files.
+        QQuickItem *inside = nullptr;
+        QTRY_VERIFY((inside = findList(sub)) != nullptr);
+        auto *insideModel = qobject_cast<FolderModel *>(inside->property("model").value<QObject *>());
+        QVERIFY(insideModel);
+        QTRY_COMPARE(insideModel->rowCount(), 4);
+
+        // Drag a rubber band diagonally from empty space below `d.txt` upward across `d.txt`, `c.txt`, and `b.txt`.
+        const qreal rowH = inside->property("contentHeight").toReal() / 4.0;
+        QVERIFY(rowH > 0.0);
+        const QPoint startPt = inside->mapToScene(QPointF(inside->width() * 0.85, rowH * 4.5)).toPoint();
+        const QPoint endPt = inside->mapToScene(QPointF(inside->width() * 0.15, rowH * 1.5)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, startPt);
+        for (int step = 1; step <= 8; ++step) {
+            const QPoint pt(startPt.x() + (endPt.x() - startPt.x()) * step / 8,
+                            startPt.y() + (endPt.y() - startPt.y()) * step / 8);
+            QTest::mouseMove(window, pt);
+        }
+        // Live selection inside the preview column while dragging.
+        QTRY_COMPARE(insideModel->selectedPaths(), QStringList({sub + "/b.txt", sub + "/c.txt", sub + "/d.txt"}));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, endPt);
+
+        // Releasing enters `sub` and keeps the rubber-banded items selected (#333),
+        // with the cursor and range anchor on the first selected item (`b.txt`, row 1),
+        // not row 0 and not the parent's reused anchor row 2 (`c.txt`).
+        QTRY_COMPARE(backend->path(), sub);
+        QTRY_COMPARE(backend->folder()->selectedPaths(), QStringList({sub + "/b.txt", sub + "/c.txt", sub + "/d.txt"}));
+        QCOMPARE(pane->property("currentIndex").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        QTRY_COMPARE(backend->folder()->selectedPaths(), QStringList({sub + "/b.txt", sub + "/c.txt"}));
+
+        // Go back to `home` on `sub`: an empty drag in `inside` must stay on
+        // `home` and keep keyboard focus in the active column (`here`).
+        backend->showItem(sub);
+        QTRY_COMPARE(backend->path(), home.path());
+        QTRY_COMPARE(backend->folder()->selectedPaths(), QStringList({sub}));
+        QTRY_VERIFY((inside = findList(sub)) != nullptr);
+        QTRY_COMPARE(qobject_cast<FolderModel *>(inside->property("model").value<QObject *>())->rowCount(), 4);
+        QQuickItem *here = findList(home.path());
+        QVERIFY(here);
+        QVERIFY(here->hasActiveFocus());
+        const QPoint emptyStart = inside->mapToScene(QPointF(inside->width() / 2, rowH * 4.5)).toPoint();
+        const QPoint emptyEnd = inside->mapToScene(QPointF(inside->width() / 2, rowH * 5.5)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, emptyStart);
+        QTest::mouseMove(window, emptyEnd);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, emptyEnd);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend->path(), home.path());
+        QVERIFY(here->hasActiveFocus());
+
+        // Plain-clicking empty space in `inside` still enters `sub` with an empty selection.
+        const QPoint emptyPt = inside->mapToScene(QPointF(inside->width() / 2, rowH * 4.5)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, emptyPt);
+        QTRY_COMPARE(backend->path(), sub);
+        QTRY_VERIFY(backend->folder()->selectedPaths().isEmpty());
     }
 };
 

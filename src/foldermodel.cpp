@@ -8,34 +8,62 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QStringConverter>
 #include <QTimeZone>
 #include <QXmlStreamReader>
+#include <QXmlStreamWriter>
 #include <QUrl>
 #include <QStandardPaths>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QMimeDatabase>
+#include <QLockFile>
+#include <QMutex>
+#include <QPair>
+#include <QSaveFile>
+#include <QScopeGuard>
 #include <QtConcurrent>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <deque>
 #include <numeric>
 #include <optional>
+#include <set>
+#include <utility>
 #include <vector>
 #include <tuple>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
+static QString desktopRecentFile() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/recently-used.xbel");
+}
+
 FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     // Copies, saves and downloads change a folder in bursts; wait for the
     // burst to settle instead of relisting on every event.
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(250);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
-    // Recents' file is rewritten (replaced) by GTK, so it's watched again
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+        if (m_path == recentPath()) {
+            const QString file = recentFile();
+            // Ignore migration lock churn when Folio's file still doesn't exist.
+            if (!QFileInfo::exists(file))
+                return;
+            if (!m_watcher.files().contains(file))
+                m_watcher.addPath(file);
+            const QString desktop = desktopRecentFile();
+            if (m_watcher.files().contains(desktop))
+                m_watcher.removePath(desktop);
+        }
+        m_debounce.start();
+    });
+    // Recents' file is replaced atomically on update, so it's watched again
     // after each change.
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &file) {
         m_debounce.start();
@@ -48,12 +76,14 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     connect(&m_staleClear, &QTimer::timeout, this, &FolderModel::clearEntries);
     connect(this, &FolderModel::pathChanged, this, &FolderModel::expandableChanged);
     connect(this, &FolderModel::queryChanged, this, &FolderModel::expandableChanged);
+    connect(this, &FolderModel::narrowChanged, this, &FolderModel::expandableChanged);
 }
 
 // Generations start at 1, so 0 stops any search or folder count still
 // running for this model.
 FolderModel::~FolderModel() {
     *m_latest = 0;
+    *m_latestCount = 0;
 }
 
 // Never deleted, like Places', so a dead mount can't stop Folio quitting: a listing
@@ -80,18 +110,19 @@ static QCache<QString, QVector<FolderModel::Entry>> &recentListings() {
 
 // The language is part of it: names sort by its alphabet.
 QString FolderModel::cacheKey() const {
-    return m_path + '\n' + (m_showHidden ? "h" : "") + '\n' + m_sort + '\n' + QLocale().name() + '\n'
-           + m_filter.join('\n');
+    return m_path + '\n' + (m_showHidden ? "h" : "") + '\n' + m_sort + '\n' + (m_foldersFirst ? "f" : "") + '\n'
+           + QLocale().name() + '\n' + m_filter.join('\n');
 }
 
 void FolderModel::remember() {
-    // Search results are a moment's question, not a folder to come back to.
-    if (!m_query.isEmpty())
+    // Search results are a moment's question, and Recents can be cleared or
+    // updated from another pane/process, so neither is cached across visits.
+    if (!m_query.isEmpty() || m_path == recentPath())
         return;
     // The folder's own items: what's opened in place is closed on coming
     // back.
     auto *own = new QVector<Entry>;
-    for (const Entry &e : m_entries)
+    for (const Entry &e : m_narrow.isEmpty() ? m_entries : m_listed)
         if (e.depth == 0)
             own->push_back(e);
     recentListings().insert(cacheKey(), own);
@@ -115,7 +146,13 @@ bool FolderModel::sameListing(const QVector<Entry> &a, const QVector<Entry> &b) 
 
 void FolderModel::setEntries(const QVector<Entry> &entries) {
     beginResetModel();
-    m_entries = entries;
+    if (m_narrow.isEmpty()) {
+        m_entries = entries;
+        m_listed.clear();
+    } else {
+        m_listed = entries;
+        m_entries = narrowed(entries, m_narrow);
+    }
     m_pathIndexDirty = true;
     endResetModel();
     emit countChanged();
@@ -133,7 +170,7 @@ void FolderModel::ensurePathIndex() const {
 
 void FolderModel::clearEntries() {
     m_staleClear.stop();
-    if (!m_entries.isEmpty())
+    if (!m_entries.isEmpty() || !m_listed.isEmpty())
         setEntries({});
 }
 
@@ -200,16 +237,30 @@ void FolderModel::setSortMode(const QString &sort) {
         reload();
 }
 
-void FolderModel::setPath(const QString &path, const QString &sort) {
+void FolderModel::setFoldersFirst(bool foldersFirst) {
+    if (foldersFirst == m_foldersFirst)
+        return;
+    m_foldersFirst = foldersFirst;
+    emit foldersFirstChanged();
+    if (!m_parsing)
+        reload();
+}
+
+void FolderModel::setPath(const QString &path, const QString &sort, bool foldersFirst) {
     const bool resort = sort != m_sort && sortModes().contains(sort);
     if (resort) {
         m_sort = sort;
         emit sortModeChanged();
     }
+    const bool groupChanged = foldersFirst != m_foldersFirst;
+    if (groupChanged) {
+        m_foldersFirst = foldersFirst;
+        emit foldersFirstChanged();
+    }
     const QString clean = path.isEmpty() || isView(path) ? path : QDir::cleanPath(path);
     if (clean != m_path)
         setPath(clean);
-    else if (resort && !m_parsing)
+    else if ((resort || groupChanged) && !m_parsing)
         reload();
 }
 
@@ -217,9 +268,17 @@ void FolderModel::setQuery(const QString &query) {
     if (query == m_query)
         return;
     m_query = query;
+    // A search lists matches of its own, from every folder below.
+    const bool clearedNarrow = !m_query.isEmpty() && !m_narrow.isEmpty();
+    if (clearedNarrow) {
+        m_narrow.clear();
+        m_listed.clear();
+    }
     // Search results are a flat list.
     if (!m_query.isEmpty())
         forgetExpanded();
+    if (clearedNarrow)
+        emit narrowChanged();
     emit queryChanged();
     setSelected({});
     if (m_parsing)
@@ -230,6 +289,56 @@ void FolderModel::setQuery(const QString &query) {
             setEntries(*cached);
     }
     reload();
+}
+
+bool FolderModel::startsNarrowing(const QString &text) {
+    if (text.isEmpty())
+        return false;
+    // One character, which outside the Basic Multilingual Plane is two
+    // UTF-16 units.
+    const QList<uint> chars = text.toUcs4();
+    return chars.size() == 1 && QChar::isLetterOrNumber(chars.first());
+}
+
+void FolderModel::setNarrow(const QString &narrow) {
+    if (narrow == m_narrow)
+        return;
+    // A search's matches aren't narrowed: its query is typed instead.
+    if (!narrow.isEmpty() && !m_query.isEmpty())
+        return;
+    if (m_narrow.isEmpty()) {
+        // Narrowing starts from the folder as it's shown, its folder counts
+        // included; folders opened in place close, as for a search. If the
+        // previous folder is still on screen while a new one loads, don't
+        // carry its stale rows into the filter.
+        m_listed.clear();
+        if (m_staleClear.isActive()) {
+            m_staleClear.stop();
+        } else {
+            for (const Entry &e : std::as_const(m_entries))
+                if (e.depth == 0)
+                    m_listed.push_back(e);
+        }
+        forgetExpanded();
+    }
+    m_narrow = narrow;
+    beginResetModel();
+    if (m_narrow.isEmpty()) {
+        m_entries = std::move(m_listed);
+        m_listed.clear();
+    } else {
+        m_entries = narrowed(m_listed, m_narrow);
+    }
+    m_pathIndexDirty = true;
+    endResetModel();
+    emit countChanged();
+    // What's no longer shown is no longer selected, so nothing out of sight
+    // is copied, moved or deleted.
+    pruneSelection();
+    emit narrowChanged();
+    // Folders counted while out of sight are counted again.
+    if (m_narrow.isEmpty() && !m_loading)
+        countFolders(m_generation);
 }
 
 void FolderModel::setItems(const QVariantList &items) {
@@ -260,9 +369,16 @@ void FolderModel::setPath(const QString &path) {
     if (!m_watcher.files().isEmpty())
         m_watcher.removePaths(m_watcher.files());
     m_path = clean;
+    m_recountAll = false;
     m_expanded.clear();
     m_open.clear();
+    // Narrowing is of one folder's items; going elsewhere ends it.
+    const bool narrowed = !m_narrow.isEmpty();
+    m_narrow.clear();
+    m_listed.clear();
     emit pathChanged();
+    if (narrowed)
+        emit narrowChanged();
     // A search is of one folder; going elsewhere ends it.
     if (!m_parsing && !m_query.isEmpty()) {
         m_query.clear();
@@ -283,6 +399,9 @@ void FolderModel::loadPath() {
         // What's still being read is for the folder left behind.
         ++m_generation;
         *m_latest = m_generation;
+        ++m_countGeneration;
+        *m_latestCount = m_countGeneration;
+        m_recountAll = false;
         setLoading(false);
         setError({});
         clearEntries();
@@ -298,9 +417,23 @@ void FolderModel::loadPath() {
             m_staleClear.start();
         }
     }
-    // Plugins' views have nothing to watch: their plugins are polled.
-    if (!isPluginView(m_path))
-        m_watcher.addPath(m_path == recentPath() ? recentFile() : m_path);
+    // Plugins' views have nothing to watch: their plugins are polled. Recents
+    // also watches its parent because its first listing may create the file,
+    // and QSaveFile replaces it by renaming a temporary file into place.
+    if (!isPluginView(m_path)) {
+        if (m_path == recentPath()) {
+            const QString file = recentFile();
+            const QString directory = QFileInfo(file).absolutePath();
+            QDir().mkpath(directory);
+            m_watcher.addPath(directory);
+            if (QFileInfo::exists(file))
+                m_watcher.addPath(file);
+            else if (const QString desktop = desktopRecentFile(); QFileInfo::exists(desktop))
+                m_watcher.addPath(desktop);
+        } else {
+            m_watcher.addPath(m_path);
+        }
+    }
     reload();
 }
 
@@ -793,6 +926,23 @@ QString FolderModel::kindForMime(const QString &mime, const QString &extension) 
     return kind;
 }
 
+static QString exactFilename(const char *raw) {
+    // A lossy decode could give this entry another file's path. A leading
+    // U+FEFF is part of a filename, not an encoding marker (QFile::decodeName
+    // strips it on Qt 6, so decode with ConvertInitialBom).
+    using Flag = QStringConverter::Flag;
+    QStringDecoder decode(QStringDecoder::Utf8, Flag::Stateless | Flag::ConvertInitialBom);
+    const QString name = decode(QByteArrayView(raw));
+    return decode.hasError() ? QString() : name;
+}
+
+static bool isExactFilename(const char *raw) {
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(raw); *p; ++p)
+        if (*p >= 0x80)
+            return !exactFilename(raw).isNull();
+    return true;
+}
+
 QString FolderModel::refinedKind(const QString &currentKind, const QString &sniffedMime, const QString &extension) {
     const QString sniffedKind = kindForMime(sniffedMime, extension);
     if (currentKind.isEmpty() || currentKind == QLatin1String("other") || currentKind == QLatin1String("text")
@@ -818,7 +968,7 @@ QString FolderModel::typeName(const QString &mime) {
 
 QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidden, const QString &sort,
                                               QString *error, const std::function<bool()> &stop,
-                                              const QLocale &locale) {
+                                              const QLocale &locale, bool foldersFirst) {
     if (path == recentPath()) {
         // Recents are always most recently used first; that's what they're for.
         return listRecent(recentFile(), showHidden, 200, stop);
@@ -849,14 +999,16 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
             ::closedir(dir);
             return {};
         }
+        const QString name = exactFilename(raw);
+        if (name.isNull())
+            continue;
         struct stat st;
         int linkError = 0;
         const bool ok = statEntry(dfd, raw, &st, &linkError);
-        const QString name = QFile::decodeName(raw);
         entries.push_back(entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes, linkError));
     }
     ::closedir(dir);
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -866,7 +1018,8 @@ bool FolderModel::isTrash(const QString &path) {
 
 QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs, const QString &query, bool showHidden,
                                                    const QString &sort, const std::function<bool()> &stop,
-                                                   int limit, const QLocale &locale, const QStringList &filter) {
+                                                   int limit, const QLocale &locale, const QStringList &filter,
+                                                   bool foldersFirst) {
     // A search's limit is for every trash together, and a listing left
     // behind stops before it reads another drive.
     QVector<Entry> entries;
@@ -875,10 +1028,10 @@ QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs,
             return {};
         if (!query.isEmpty() && entries.size() >= limit)
             break;
-        entries += query.isEmpty() ? list(dir + "/files", showHidden, sort, nullptr, stop, locale)
-                                   : search(dir + "/files", query, showHidden, sort, stop, limit - entries.size(), locale, filter);
+        entries += query.isEmpty() ? list(dir + "/files", showHidden, sort, nullptr, stop, locale, foldersFirst)
+                                   : search(dir + "/files", query, showHidden, sort, stop, limit - entries.size(), locale, filter, {}, foldersFirst);
     }
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -948,10 +1101,20 @@ struct SearchFilter {
     }
 };
 
+QVector<FolderModel::Entry> FolderModel::narrowed(const QVector<Entry> &entries, const QString &narrow) {
+    const SearchFilter wanted(narrow);
+    QVector<Entry> rows;
+    for (const Entry &e : entries)
+        if (e.depth == 0 && wanted.matchesName(e.name, e.isDir))
+            rows.push_back(e);
+    return rows;
+}
+
 QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QString &query, bool showHidden,
                                                 const QString &sort, const std::function<bool()> &stop,
                                                 int limit, const QLocale &locale, const QStringList &filter,
-                                                const std::function<void(const QVector<Entry> &)> &found) {
+                                                const std::function<void(const QVector<Entry> &)> &found,
+                                                bool foldersFirst) {
     QVector<Entry> entries;
     // What's been found since `found` was last told.
     qsizetype told = 0;
@@ -998,7 +1161,9 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
             const unsigned char dtype = ent->d_type;
             const bool definitelyDir = dtype == DT_DIR;
             const bool definitelyNonDir = dtype != DT_DIR && dtype != DT_LNK && dtype != DT_UNKNOWN;
-            const QString name = QFile::decodeName(raw);
+            const QString name = exactFilename(raw);
+            if (name.isNull())
+                continue;
 
             // Check name match before stating, when we know it's not a dir (or no ext: filter).
             bool statLoaded = false;
@@ -1051,7 +1216,7 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
         ::closedir(dir);
     }
     tell(true);
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -1070,44 +1235,49 @@ static QCollator collatorFor(const QLocale &locale) {
 
 // The order a sort mode names, read once rather than on every compare.
 struct Order {
-    explicit Order(const QString &sort)
-        : newest(sort == "modified"), oldest(sort == "oldest"), size(sort == "size"), kind(sort == "kind") {}
-    bool newest, oldest, size, kind;
+    explicit Order(const QString &sort, bool foldersFirst = false)
+        : newest(sort == "modified"), oldest(sort == "oldest"), size(sort == "size"), kind(sort == "kind"),
+          foldersFirst(foldersFirst) {}
+    bool newest, oldest, size, kind, foldersFirst;
 
     // Whether `a` comes before `b`, `collate` comparing their names (or,
     // given true, their extensions) as a collator does.
     template <typename Collate>
     bool operator()(const FolderModel::Entry &a, const FolderModel::Entry &b, const Collate &collate) const {
-        // Folders first in every order, as everywhere else on the desktop.
-        if (a.isDir != b.isDir)
+        if (foldersFirst && a.isDir != b.isDir)
             return a.isDir;
         if (newest && a.modified != b.modified)
             return a.modified > b.modified;
         if (oldest && a.modified != b.modified)
             return a.modified < b.modified;
-        // Biggest first; folders have no size of their own and stay by name.
-        if (size && !a.isDir && a.size != b.size)
-            return a.size > b.size;
-        if (kind && !a.isDir) {
+        // Biggest first; folders have no size of their own, so when mixed with
+        // files they sort after them by name.
+        if (size) {
+            if (a.isDir != b.isDir)
+                return !a.isDir;
+            if (!a.isDir && a.size != b.size)
+                return a.size > b.size;
+        }
+        if (kind) {
             if (a.kind != b.kind)
                 return a.kind < b.kind;
-            if (a.extension != b.extension)
+            if (!a.isDir && !b.isDir && a.extension != b.extension)
                 return collate(true) < 0;
         }
         return collate(false) < 0;
     }
 };
 
-void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale) {
+void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale, bool foldersFirst) {
     if (entries.size() <= 1)
         return;
     // The C locale's keys keep the case its compare ignores.
     if (locale.language() == QLocale::C) {
-        std::stable_sort(entries.begin(), entries.end(), before(sort, locale));
+        std::stable_sort(entries.begin(), entries.end(), before(sort, locale, foldersFirst));
         return;
     }
     const QCollator collator = collatorFor(locale);
-    const Order comesBefore(sort);
+    const Order comesBefore(sort, foldersFirst);
     const bool byNameOnly = !comesBefore.newest && !comesBefore.oldest && !comesBefore.size && !comesBefore.kind;
     // By name, every entry's key is needed up front. By date, size or kind,
     // compute name keys lazily on ties so sorting a large folder by date or
@@ -1144,51 +1314,281 @@ void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, cons
     entries = std::move(sorted);
 }
 
-std::function<bool(const FolderModel::Entry &, const FolderModel::Entry &)> FolderModel::before(const QString &sort, const QLocale &locale) {
+std::function<bool(const FolderModel::Entry &, const FolderModel::Entry &)> FolderModel::before(const QString &sort, const QLocale &locale, bool foldersFirst) {
     auto collator = std::make_shared<QCollator>(collatorFor(locale));
-    return [collator, order = Order(sort)](const Entry &a, const Entry &b) {
+    return [collator, order = Order(sort, foldersFirst)](const Entry &a, const Entry &b) {
         return order(a, b, [&](bool extension) {
             return extension ? collator->compare(a.extension, b.extension) : collator->compare(a.name, b.name);
         });
     };
 }
 
-// Recents are GTK's recently used files (~/.local/share/recently-used.xbel),
-// which every GTK and many other apps add to: the files still there, the
-// most recently used first.
-QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool showHidden, int limit,
-                                                    const std::function<bool()> &stop) {
-    struct Used { QString path; QDateTime when; };
-    QVector<Used> used;
+struct RecentBookmark {
+    QString path;
+    QDateTime when;
+};
+
+// Bounded separately from the 200-row view limit so older visible entries
+// survive runs of missing, offline, or hidden bookmarks without unbounded growth.
+static constexpr qsizetype maxStoredRecentBookmarks = 2000;
+
+static void sortRecentBookmarks(QVector<RecentBookmark> &bookmarks) {
+    std::stable_sort(bookmarks.begin(), bookmarks.end(), [](const RecentBookmark &a, const RecentBookmark &b) {
+        if (a.when.isValid() != b.when.isValid())
+            return a.when.isValid();
+        return a.when > b.when;
+    });
+}
+
+// Reading saved bookmarks does not stat their paths. recordRecent() uses
+// this on the writer thread, where checking an old network or unplugged drive
+// can block or silently discard history.
+static QVector<RecentBookmark> readRecentBookmarks(const QString &xbel, bool *opened = nullptr,
+                                                   quint64 *generation = nullptr) {
+    QVector<RecentBookmark> bookmarks;
+    if (generation)
+        *generation = 0;
     QFile file(xbel);
-    if (file.open(QIODevice::ReadOnly)) {
+    const bool ok = file.open(QIODevice::ReadOnly);
+    if (opened)
+        *opened = ok;
+    if (ok) {
         QXmlStreamReader xml(&file);
         while (!xml.atEnd()) {
-            if (xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QLatin1String("bookmark")) {
+            if (xml.readNext() != QXmlStreamReader::StartElement)
+                continue;
+            if (xml.name() == QLatin1String("xbel")) {
+                if (generation)
+                    *generation = xml.attributes().value("generation").toULongLong();
+                continue;
+            }
+            if (xml.name() == QLatin1String("bookmark")) {
                 const auto attrs = xml.attributes();
                 const QUrl url(attrs.value("href").toString());
                 QDateTime when = QDateTime::fromString(attrs.value("visited").toString(), Qt::ISODate);
                 const QDateTime modified = QDateTime::fromString(attrs.value("modified").toString(), Qt::ISODate);
                 if (!when.isValid() || (modified.isValid() && modified > when))
                     when = modified;
-                if (url.isLocalFile())
-                    used.push_back({url.toLocalFile(), when});
+                if (url.isLocalFile()) {
+                    // Fully decoded URLs can replace invalid percent-encoded
+                    // bytes with U+FFFD, pointing Recents at another item.
+                    const QString host = url.host();
+                    const QString path = url.path(QUrl::FullyDecoded);
+                    const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
+                    if ((host.isEmpty() || host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
+                        && path.startsWith(QLatin1Char('/')) && !raw.contains('\0') && QFile::encodeName(path) == raw)
+                        bookmarks.push_back({path, when});
+                }
             }
         }
     }
-    std::stable_sort(used.begin(), used.end(), [](const Used &a, const Used &b) { return a.when > b.when; });
+    sortRecentBookmarks(bookmarks);
+    return bookmarks;
+}
+
+static quint64 readRecentGeneration(const QString &xbel) {
+    QFile file(xbel);
+    if (!file.open(QIODevice::ReadOnly))
+        return 0;
+    QXmlStreamReader xml(&file);
+    while (!xml.atEnd()) {
+        if (xml.readNext() == QXmlStreamReader::StartElement)
+            return xml.name() == QLatin1String("xbel") ? xml.attributes().value("generation").toULongLong() : 0;
+    }
+    return 0;
+}
+
+static QVector<RecentBookmark> uniqueRecentBookmarks(const QVector<RecentBookmark> &bookmarks, qsizetype limit = 0) {
+    QVector<RecentBookmark> unique;
+    unique.reserve(limit > 0 ? qMin(bookmarks.size(), limit) : bookmarks.size());
+    QSet<QString> seen;
+    for (const RecentBookmark &bookmark : bookmarks) {
+        if (limit > 0 && unique.size() >= limit)
+            break;
+        if (seen.contains(bookmark.path))
+            continue;
+        seen.insert(bookmark.path);
+        unique.push_back(bookmark);
+    }
+    return unique;
+}
+
+static bool writeRecentBookmarks(const QString &destination, const QVector<RecentBookmark> &bookmarks,
+                                 quint64 generation = 0) {
+    QSaveFile output(destination);
+    output.setDirectWriteFallback(false);
+    if (!output.open(QIODevice::WriteOnly))
+        return false;
+    output.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    QXmlStreamWriter xml(&output);
+    xml.setAutoFormatting(true);
+    xml.writeStartDocument();
+    xml.writeStartElement(QStringLiteral("xbel"));
+    xml.writeAttribute(QStringLiteral("version"), QStringLiteral("1.0"));
+    if (generation > 0)
+        xml.writeAttribute(QStringLiteral("generation"), QString::number(generation));
+    for (const RecentBookmark &bookmark : bookmarks) {
+        xml.writeStartElement(QStringLiteral("bookmark"));
+        xml.writeAttribute(QStringLiteral("href"), QUrl::fromLocalFile(bookmark.path).toString(QUrl::FullyEncoded));
+        if (bookmark.when.isValid()) {
+            const QString stamp = bookmark.when.toUTC().toString(Qt::ISODateWithMs);
+            xml.writeAttribute(QStringLiteral("modified"), stamp);
+            xml.writeAttribute(QStringLiteral("visited"), stamp);
+        }
+        xml.writeEndElement();
+    }
+    xml.writeEndElement();
+    xml.writeEndDocument();
+    return !xml.hasError() && output.commit();
+}
+
+static bool lockRecentFile(const QString &filePath, QLockFile &lock) {
+    if (!QDir().mkpath(QFileInfo(filePath).absolutePath()))
+        return false;
+    lock.setStaleLockTime(30000);
+    return lock.tryLock(1000);
+}
+
+static QMutex &recentWriteMutex() {
+    static QMutex mutex;
+    return mutex;
+}
+
+static QMutex &recentQueueMutex() {
+    static QMutex mutex;
+    return mutex;
+}
+
+static quint64 nextRecentOpSeq() {
+    static std::atomic<quint64> seq{0};
+    return seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+static std::atomic<quint64> &committedClearSeq() {
+    static std::atomic<quint64> seq{0};
+    return seq;
+}
+
+static std::atomic<int> &pendingLocalClears() {
+    static std::atomic<int> count{0};
+    return count;
+}
+
+// Guarded by recentQueueMutex(). Tracks the generation committed by the latest
+// in-flight local clear so opens queued immediately after it bind to that
+// clear's generation rather than a later cross-process clear's generation.
+static QPair<QString, std::shared_ptr<std::optional<quint64>>> &latestPendingClear() {
+    static QPair<QString, std::shared_ptr<std::optional<quint64>>> clear;
+    return clear;
+}
+
+// Guarded by recentQueueMutex(). Sequence numbers of active recordRecent /
+// recordRecentAsync operations so committedRecentPathSeqs() can retire entries
+// as soon as no older operation can still commit.
+static std::set<quint64> &inFlightRecordSeqs() {
+    static std::set<quint64> seqs;
+    return seqs;
+}
+
+struct InFlightRecordOp {
+    quint64 seq = 0;
+    explicit InFlightRecordOp(quint64 s) : seq(s) {}
+    ~InFlightRecordOp() {
+        if (seq == 0)
+            return;
+        QMutexLocker queueLocker(&recentQueueMutex());
+        inFlightRecordSeqs().erase(seq);
+    }
+};
+
+// Guarded by recentWriteMutex(). Tracks the latest committed op seq per
+// (xbelFile, targetFile) so out-of-order background path checks cannot replace
+// a newer open of the same file with an older openedAt timestamp.
+static QHash<QPair<QString, QString>, quint64> &committedRecentPathSeqs() {
+    static QHash<QPair<QString, QString>, quint64> seqs;
+    return seqs;
+}
+
+// Caller must hold recentWriteMutex() and must not hold recentQueueMutex().
+static void pruneCommittedRecentPathSeqs(quint64 finishingSeq) {
+    auto &pathSeqs = committedRecentPathSeqs();
+    if (pathSeqs.isEmpty())
+        return;
+    std::optional<quint64> minOther;
+    {
+        QMutexLocker queueLocker(&recentQueueMutex());
+        for (quint64 active : inFlightRecordSeqs()) {
+            if (active != finishingSeq) {
+                minOther = active;
+                break;
+            }
+        }
+    }
+    if (!minOther) {
+        pathSeqs.clear();
+        return;
+    }
+    for (auto it = pathSeqs.begin(); it != pathSeqs.end(); ) {
+        if (it.value() <= *minOther)
+            it = pathSeqs.erase(it);
+        else
+            ++it;
+    }
+}
+
+static void markClearCommitted(quint64 clearSeq) {
+    quint64 prev = committedClearSeq().load(std::memory_order_relaxed);
+    while (clearSeq > prev
+           && !committedClearSeq().compare_exchange_weak(prev, clearSeq, std::memory_order_acq_rel)) {
+    }
+}
+
+static QThreadPool &recentWriterPool() {
+    static QThreadPool *const pool = [] {
+        qAddPostRoutine([] {
+            // Drain generation snapshots, then path validations, then their writes.
+            recentWriterPool().waitForDone(500);
+            FolderModel::listingPool().waitForDone(500);
+            recentWriterPool().waitForDone(1000);
+        });
+        auto *p = new QThreadPool;
+        p->setMaxThreadCount(1);
+        return p;
+    }();
+    return *pool;
+}
+
+// Recents are stored in Folio's own XBEL file. On first use, existing
+// desktop history is imported without changing its source.
+QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool showHidden, int limit,
+                                                    const std::function<bool()> &stop) {
+    // Adopt the desktop's existing history once, then keep Folio's history
+    // independent. The source remains untouched for other applications.
+    QString source = xbel;
+    if (xbel == recentFile() && !QFileInfo::exists(xbel)) {
+        if (stop && stop())
+            return {};
+        QLockFile lock(xbel + QStringLiteral(".lock"));
+        if (lockRecentFile(xbel, lock) && !QFileInfo::exists(xbel))
+            writeRecentBookmarks(xbel, uniqueRecentBookmarks(readRecentBookmarks(desktopRecentFile()),
+                                                             maxStoredRecentBookmarks));
+        // If Folio's data directory isn't writable, still show the desktop history.
+        if (!QFileInfo::exists(xbel))
+            source = desktopRecentFile();
+    }
+    const QVector<RecentBookmark> bookmarks = readRecentBookmarks(source);
 
     QVector<Entry> entries;
-    QStringList seen;
+    QSet<QString> seen;
     QMimeDatabase mimes;
-    for (const Used &u : used) {
+    for (const RecentBookmark &bookmark : bookmarks) {
         // Each check can wait on a slow drive, so leaving Recents stops it.
         if (stop && stop())
             break;
-        const QFileInfo info(u.path);
-        if (seen.contains(u.path) || !info.exists() || (!showHidden && info.fileName().startsWith('.')))
+        const QFileInfo info(bookmark.path);
+        if (seen.contains(bookmark.path) || !info.exists() || (!showHidden && info.fileName().startsWith('.')))
             continue;
-        seen << u.path;
+        seen.insert(bookmark.path);
         entries.push_back(entryFor(info, mimes));
         if (entries.size() == limit)
             break;
@@ -1215,7 +1615,239 @@ QVector<FolderModel::Entry> FolderModel::listItems(const QVariantList &items, co
 }
 
 QString FolderModel::recentFile() {
-    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/recently-used.xbel";
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/folio/recently-used.xbel");
+}
+
+static bool recordRecentLocked(const QString &target, const QDateTime &openedAt,
+                               const QString &filePath, const QString &desktopSource,
+                               std::optional<quint64> expectedGeneration = std::nullopt,
+                               quint64 seq = 0) {
+    const auto pruneOnExit = qScopeGuard([seq] {
+        if (seq > 0)
+            pruneCommittedRecentPathSeqs(seq);
+    });
+    auto &pathSeqs = committedRecentPathSeqs();
+    const QPair<QString, QString> pathKey(filePath, target);
+    if (seq > 0 && pathSeqs.value(pathKey, 0) >= seq)
+        return false;
+
+    QLockFile lock(filePath + QStringLiteral(".lock"));
+    if (!lockRecentFile(filePath, lock))
+        return false;
+
+    // The first successful use adopts the existing desktop history. Never
+    // write back to or remove the shared freedesktop file.
+    QVector<RecentBookmark> existing;
+    quint64 generation = 0;
+    if (QFileInfo::exists(filePath)) {
+        bool opened = false;
+        existing = readRecentBookmarks(filePath, &opened, &generation);
+        if (!opened)
+            return false;
+        // Another process cleared Recents after this async open began; skip
+        // writing so pre-clear opens cannot repopulate cleared history.
+        if (expectedGeneration && generation != *expectedGeneration)
+            return false;
+    } else {
+        existing = readRecentBookmarks(desktopSource);
+    }
+
+    // Reopening a file always replaces its previous entry (even if future-dated),
+    // while keeping every other entry's original timestamp intact.
+    existing.removeIf([&](const RecentBookmark &b) { return b.path == target; });
+    QVector<RecentBookmark> updated;
+    updated.reserve(existing.size() + 1);
+    updated.push_back({target, openedAt});
+    updated += existing;
+    sortRecentBookmarks(updated);
+    if (!writeRecentBookmarks(filePath, uniqueRecentBookmarks(updated, maxStoredRecentBookmarks), generation))
+        return false;
+    if (seq > 0) {
+        quint64 &latest = pathSeqs[pathKey];
+        if (seq > latest)
+            latest = seq;
+    }
+    return true;
+}
+
+static void queueRecentValidation(const QString &path, quint64 seq, const QDateTime &openedAt,
+                                  const QString &destination, const QString &desktopSource,
+                                  quint64 expectedGeneration,
+                                  std::shared_ptr<InFlightRecordOp> inFlight) {
+    FolderModel::listingPool().start(
+        [path, seq, openedAt, destination, desktopSource, expectedGeneration, inFlight = std::move(inFlight)]() mutable {
+            const QFileInfo info(path);
+            if (!info.exists() || !info.isFile())
+                return;
+            const QString target = QDir::cleanPath(info.absoluteFilePath());
+            recentWriterPool().start(
+                [target, seq, openedAt, destination, desktopSource, expectedGeneration,
+                 inFlight = std::move(inFlight)] {
+                    QMutexLocker locker(&recentWriteMutex());
+                    if (seq < committedClearSeq().load(std::memory_order_acquire)) {
+                        pruneCommittedRecentPathSeqs(seq);
+                        return;
+                    }
+                    recordRecentLocked(target, openedAt, destination, desktopSource, expectedGeneration, seq);
+                });
+        });
+}
+
+bool FolderModel::recordRecent(const QString &path) {
+    quint64 seq = 0;
+    std::shared_ptr<InFlightRecordOp> inFlight;
+    {
+        QMutexLocker queueLocker(&recentQueueMutex());
+        seq = nextRecentOpSeq();
+        inFlightRecordSeqs().insert(seq);
+        inFlight = std::make_shared<InFlightRecordOp>(seq);
+    }
+    const QDateTime openedAt = QDateTime::currentDateTimeUtc();
+    const QFileInfo info(path);
+    if (!info.exists() || !info.isFile())
+        return false;
+    const QString target = QDir::cleanPath(info.absoluteFilePath());
+    QMutexLocker locker(&recentWriteMutex());
+    if (seq < committedClearSeq().load(std::memory_order_acquire)) {
+        pruneCommittedRecentPathSeqs(seq);
+        return false;
+    }
+    return recordRecentLocked(target, openedAt, recentFile(), desktopRecentFile(), std::nullopt, seq);
+}
+
+void FolderModel::recordRecentAsync(const QString &path) {
+    const QDateTime openedAt = QDateTime::currentDateTimeUtc();
+    const QString destination = recentFile();
+    const QString desktopSource = desktopRecentFile();
+    quint64 seq = 0;
+    std::shared_ptr<InFlightRecordOp> inFlight;
+    {
+        QMutexLocker queueLocker(&recentQueueMutex());
+        seq = nextRecentOpSeq();
+        inFlightRecordSeqs().insert(seq);
+        inFlight = std::make_shared<InFlightRecordOp>(seq);
+        if (pendingLocalClears().load(std::memory_order_acquire) > 0) {
+            std::shared_ptr<std::optional<quint64>> pendingClearGen;
+            if (latestPendingClear().first == destination)
+                pendingClearGen = latestPendingClear().second;
+            // A local clear is already in flight: wait behind it on the FIFO
+            // writer pool and bind to the exact generation that clear commits,
+            // so a later cross-process clear still rejects this open.
+            recentWriterPool().start(
+                [path, seq, openedAt, destination, desktopSource, pendingClearGen = std::move(pendingClearGen),
+                 inFlight = std::move(inFlight)]() mutable {
+                    quint64 expectedGeneration = 0;
+                    {
+                        QMutexLocker locker(&recentWriteMutex());
+                        if (seq < committedClearSeq().load(std::memory_order_acquire)) {
+                            pruneCommittedRecentPathSeqs(seq);
+                            return;
+                        }
+                        if (pendingClearGen && pendingClearGen->has_value())
+                            expectedGeneration = **pendingClearGen;
+                        else
+                            expectedGeneration = readRecentGeneration(destination);
+                    }
+                    queueRecentValidation(path, seq, openedAt, destination, desktopSource,
+                                          expectedGeneration, std::move(inFlight));
+                });
+            return;
+        }
+    }
+    // Capture the persisted generation immediately before queuing so a
+    // cross-process clear while worker tasks are waiting is never missed, then
+    // validate the opened path on listingPool() so a stalled mount cannot block
+    // local Recents writes or Clear Recents.
+    queueRecentValidation(path, seq, openedAt, destination, desktopSource,
+                          readRecentGeneration(destination), std::move(inFlight));
+}
+
+static bool clearRecentLocked(const QString &filePath, quint64 clearSeq, bool isDefault,
+                              quint64 *committedGeneration = nullptr) {
+    QLockFile lock(filePath + QStringLiteral(".lock"));
+    if (!lockRecentFile(filePath, lock))
+        return false;
+    const quint64 nextGeneration = readRecentGeneration(filePath) + 1;
+    // Keep an empty Folio-owned file as the migration marker and bump its
+    // generation so older async opens cannot repopulate cleared history,
+    // independent of wall-clock jumps or future-dated imported entries.
+    if (!writeRecentBookmarks(filePath, {}, nextGeneration))
+        return false;
+    if (committedGeneration)
+        *committedGeneration = nextGeneration;
+    if (isDefault)
+        markClearCommitted(clearSeq);
+    auto &pathSeqs = committedRecentPathSeqs();
+    for (auto it = pathSeqs.begin(); it != pathSeqs.end(); ) {
+        if (it.key().first == filePath && (clearSeq == 0 || it.value() <= clearSeq))
+            it = pathSeqs.erase(it);
+        else
+            ++it;
+    }
+    return true;
+}
+
+bool FolderModel::clearRecent(const QString &path) {
+    const QString filePath = path.isEmpty() ? recentFile() : path;
+    const bool isDefault = filePath == recentFile();
+    QMutexLocker locker(&recentWriteMutex());
+    quint64 clearSeq = 0;
+    std::shared_ptr<std::optional<quint64>> committedGen;
+    if (isDefault) {
+        QMutexLocker queueLocker(&recentQueueMutex());
+        pendingLocalClears().fetch_add(1, std::memory_order_acq_rel);
+        clearSeq = nextRecentOpSeq();
+        committedGen = std::make_shared<std::optional<quint64>>();
+        latestPendingClear() = {filePath, committedGen};
+    }
+    const auto finishClear = qScopeGuard([isDefault, committedGen] {
+        if (!isDefault)
+            return;
+        QMutexLocker queueLocker(&recentQueueMutex());
+        if (latestPendingClear().second == committedGen)
+            latestPendingClear() = {};
+        pendingLocalClears().fetch_sub(1, std::memory_order_acq_rel);
+    });
+    quint64 nextGeneration = 0;
+    const bool ok = clearRecentLocked(filePath, clearSeq, isDefault, &nextGeneration);
+    if (ok && committedGen)
+        *committedGen = nextGeneration;
+    return ok;
+}
+
+void FolderModel::clearRecentAsync(QObject *context, const std::function<void(bool)> &done) {
+    const QString filePath = recentFile();
+    auto *watcher = new QFutureWatcher<bool>(context);
+    QObject::connect(watcher, &QFutureWatcherBase::finished, context, [watcher, done] {
+        const bool ok = watcher->result();
+        watcher->deleteLater();
+        if (done)
+            done(ok);
+    });
+    QFuture<bool> future;
+    {
+        QMutexLocker queueLocker(&recentQueueMutex());
+        pendingLocalClears().fetch_add(1, std::memory_order_acq_rel);
+        const quint64 clearSeq = nextRecentOpSeq();
+        auto committedGen = std::make_shared<std::optional<quint64>>();
+        latestPendingClear() = {filePath, committedGen};
+        future = QtConcurrent::run(&recentWriterPool(), [filePath, clearSeq, committedGen] {
+            const auto finishClear = qScopeGuard([committedGen] {
+                QMutexLocker queueLocker(&recentQueueMutex());
+                if (latestPendingClear().second == committedGen)
+                    latestPendingClear() = {};
+                pendingLocalClears().fetch_sub(1, std::memory_order_acq_rel);
+            });
+            QMutexLocker locker(&recentWriteMutex());
+            quint64 nextGeneration = 0;
+            const bool ok = clearRecentLocked(filePath, clearSeq, true, &nextGeneration);
+            if (ok)
+                *committedGen = nextGeneration;
+            return ok;
+        });
+    }
+    watcher->setFuture(future);
 }
 
 void FolderModel::summarize(Entry &entry, bool showHidden) {
@@ -1244,7 +1876,7 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
             break;
         }
         const char *raw = ent->d_name;
-        if (skipDotEntry(raw, showHidden))
+        if (skipDotEntry(raw, showHidden) || !isExactFilename(raw))
             continue;
         ++count;
         const char *dot = std::strrchr(raw, '.');
@@ -1253,7 +1885,7 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
         const QString ext = QString::fromLatin1(dot + 1).toLower();
         if (!pictures.contains(ext))
             continue;
-        const QString name = QFile::decodeName(raw);
+        const QString name = exactFilename(raw);
         if (found == 0) {
             best[0] = name;
             found = 1;
@@ -1285,6 +1917,7 @@ static int itemCountBounded(const QString &folder, bool showHidden, const std::f
     if (!dir)
         return -1;
     int count = 0;
+    int scanned = 0;
     for (;;) {
         errno = 0;
         dirent *ent = ::readdir(dir);
@@ -1300,11 +1933,12 @@ static int itemCountBounded(const QString &folder, bool showHidden, const std::f
             ::closedir(dir);
             return -1;
         }
-        ++count;
-        if (limit > 0 && count > limit) {
+        if (limit > 0 && ++scanned > limit) {
             ::closedir(dir);
             return -2;
         }
+        if (isExactFilename(raw))
+            ++count;
     }
 }
 
@@ -1316,17 +1950,20 @@ void FolderModel::reload() {
     if (m_path.isEmpty())
         return;
     const quint64 generation = ++m_generation;
+    *m_latest = generation;
+    ++m_countGeneration;
+    *m_latestCount = m_countGeneration;
     setLoading(true);
 
     const QString path = m_path;
     const bool showHidden = m_showHidden;
     const QString sort = m_sort;
+    const bool foldersFirst = m_foldersFirst;
     const QString query = m_query;
     const QLocale locale;
     const QVariantList items = m_items;
     const QStringList filter = m_filter;
     const QStringList expanded = expandable() ? QStringList(m_expanded.begin(), m_expanded.end()) : QStringList();
-    *m_latest = generation;
     // A search of a folder shows its matches as they're found.
     if (!query.isEmpty() && path != recentPath() && !isPluginView(path) && !isTrash(path)) {
         searchHere(generation);
@@ -1352,7 +1989,8 @@ void FolderModel::reload() {
         const QVector<Entry> entries = m_open.isEmpty() ? listed : flatten(listed, m_open);
         // Unchanged (the usual case after showing a remembered listing):
         // leave the items alone, and only fill in folder counts still missing.
-        const bool same = error == m_error && !m_entries.isEmpty() && sameListing(m_entries, entries);
+        const QVector<Entry> &shown = m_narrow.isEmpty() ? m_entries : m_listed;
+        const bool same = error == m_error && !shown.isEmpty() && sameListing(shown, entries);
         if (!same)
             setEntries(entries);
         pruneSelection();
@@ -1367,17 +2005,19 @@ void FolderModel::reload() {
             remember();
         else
             recentListings().remove(cacheKey());
-        countFolders(generation);
+        countFolders(generation, std::exchange(m_recountAll, false));
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, showHidden, sort, query, items, filter, expanded, latest, generation, locale] {
+    const QString recentXbel = path == recentPath() ? recentFile() : QString();
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, recentXbel, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
         // Finding the drives' trash looks over every mount, so it's done here,
         // off the window's thread.
         const QStringList trashDirs = isTrash(path) ? FileOps::trashDirs() : QStringList();
         auto entries = isPluginView(path) ? listItems(items, query)
-                     : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter)
-                     : list(path, showHidden, sort, &error, overtaken, locale);
+                     : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter, foldersFirst)
+                     : path == recentPath() ? listRecent(recentXbel, showHidden, 200, overtaken)
+                     : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
         if (!isPluginView(path) && !compiledFilter.empty)
             entries.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
@@ -1389,7 +2029,7 @@ void FolderModel::reload() {
             if (overtaken())
                 break;
             QString why;
-            auto items = list(folder, showHidden, sort, &why, overtaken, locale);
+            auto items = list(folder, showHidden, sort, &why, overtaken, locale, foldersFirst);
             if (!why.isEmpty()) {
                 unread.insert(folder, why);
                 continue;
@@ -1402,35 +2042,75 @@ void FolderModel::reload() {
     }));
 }
 
-void FolderModel::countFolders(quint64 generation) {
+// Counts the folders shown over again: what a copy or a move put in one,
+// or took out of it, isn't a change to the folder that lists it.
+void FolderModel::recount() {
+    // While a listing is under way, m_entries may still belong to the folder
+    // left behind; defer the recount until the listing lands instead.
+    if (m_loading) {
+        m_recountAll = true;
+        return;
+    }
+    countFolders(m_generation, true);
+}
+
+void FolderModel::countFolders(quint64 generation, bool again) {
     struct FolderRef {
         int row;
         QString path;
         int count = -1;
     };
+    const bool full = again || m_recountAll;
     // Only the folders not counted yet: a listing just read, or one whose
-    // counting was overtaken by a re-read (and so remembered without them).
+    // counting was overtaken by a re-read (and so remembered without them),
+    // unless a full recount is requested or already under way.
     QVector<FolderRef> folders;
-    for (int row = 0; row < m_entries.size(); ++row)
-        if (m_entries[row].isDir && m_entries[row].itemCount < 0)
+    bool hasUncounted = false;
+    for (int row = 0; row < m_entries.size(); ++row) {
+        if (!m_entries[row].isDir)
+            continue;
+        if (m_entries[row].itemCount < 0)
+            hasUncounted = true;
+        if (full || m_entries[row].itemCount < 0)
             folders.push_back({row, m_entries[row].path, -1});
-    if (folders.isEmpty())
+    }
+    if (!again && !hasUncounted)
         return;
+    if (folders.isEmpty()) {
+        m_recountAll = false;
+        return;
+    }
 
     const bool showHidden = m_showHidden;
+    m_recountAll = full;
+    const quint64 countGeneration = ++m_countGeneration;
+    *m_latestCount = countGeneration;
     auto *watcher = new QFutureWatcher<QVector<FolderRef>>(this);
-    connect(watcher, &QFutureWatcherBase::resultsReadyAt, this, [this, watcher, generation](int from, int to) {
-        if (generation != m_generation)
+    // Lazily maps path -> m_listed row while narrowed so updating m_listed
+    // stays O(1) per folder instead of scanning linearly on every count.
+    auto listedIndex = std::make_shared<QHash<QString, int>>();
+    connect(watcher, &QFutureWatcherBase::resultsReadyAt, this, [this, watcher, generation, countGeneration, listedIndex](int from, int to) {
+        if (generation != m_generation || countGeneration != m_countGeneration)
             return;
+        if (!m_narrow.isEmpty() && listedIndex->isEmpty() && !m_listed.isEmpty()) {
+            listedIndex->reserve(m_listed.size());
+            for (int row = 0; row < m_listed.size(); ++row)
+                listedIndex->insert(m_listed[row].path, row);
+        }
         QVector<int> updated;
         for (int i = from; i < to; ++i) {
             for (const auto &summary : watcher->resultAt(i)) {
                 int row = summary.row;
                 if (row < 0 || row >= m_entries.size() || m_entries[row].path != summary.path)
                     row = indexOfPath(summary.path);
-                if (row < 0)
+                if (row < 0 || m_entries[row].itemCount == summary.count)
                     continue;
                 m_entries[row].itemCount = summary.count;
+                if (!m_narrow.isEmpty()) {
+                    if (const auto it = listedIndex->constFind(summary.path);
+                        it != listedIndex->cend() && *it < m_listed.size() && m_listed[*it].path == summary.path)
+                        m_listed[*it].itemCount = summary.count;
+                }
                 updated.push_back(row);
             }
         }
@@ -1442,17 +2122,20 @@ void FolderModel::countFolders(quint64 generation) {
         // just arrived.
         emit countChanged();
     });
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, countGeneration, full] {
         watcher->deleteLater();
-        if (generation != m_generation)
+        if (generation != m_generation || countGeneration != m_countGeneration)
             return;
+        if (full && !m_loading)
+            m_recountAll = false;
         remember();
     });
     const auto latest = m_latest;
-    watcher->setFuture(QtConcurrent::run([folders, showHidden, latest, generation](QPromise<QVector<FolderRef>> &promise) mutable {
-        // Overtaken (another folder, or a re-read), the counts would be
-        // thrown away, so it stops instead of listing every subfolder.
-        const auto overtaken = [&] { return *latest != generation; };
+    const auto latestCount = m_latestCount;
+    watcher->setFuture(QtConcurrent::run([folders, showHidden, latest, generation, latestCount, countGeneration](QPromise<QVector<FolderRef>> &promise) mutable {
+        // Overtaken (another folder, a re-read, or a newer count), the counts
+        // would be thrown away, so it stops instead of listing every subfolder.
+        const auto overtaken = [&] { return *latest != generation || *latestCount != countGeneration; };
         constexpr int fastPassLimit = 1024;
         QVector<FolderRef> batch;
         QVector<FolderRef> large;
@@ -1639,6 +2322,7 @@ int FolderModel::indexOf(const QString &name) const {
 void FolderModel::searchHere(quint64 generation) {
     const QString path = m_path, query = m_query, sort = m_sort;
     const bool showHidden = m_showHidden;
+    const bool foldersFirst = m_foldersFirst;
     const QStringList filter = m_filter;
     const QLocale locale;
     const auto latest = m_latest;
@@ -1672,7 +2356,7 @@ void FolderModel::searchHere(quint64 generation) {
             QVector<Entry> all;
             for (const QVector<Entry> &found : watcher->future().results())
                 all += found;
-            sortEntries(all, m_sort);
+            sortEntries(all, m_sort, QLocale(), m_foldersFirst);
             if (!sameListing(m_entries, all))
                 setEntries(all);
             // What was selected and is no longer found isn't selected.
@@ -1680,11 +2364,11 @@ void FolderModel::searchHere(quint64 generation) {
         }
         setLoading(false);
         emit loaded();
-        countFolders(generation);
+        countFolders(generation, std::exchange(m_recountAll, false));
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, query, showHidden, sort, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, query, showHidden, sort, foldersFirst, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
         search(path, query, showHidden, sort, [&] { return *latest != generation; }, 1000, locale, filter,
-               [&](const QVector<Entry> &found) { promise.addResult(found); });
+               [&](const QVector<Entry> &found) { promise.addResult(found); }, foldersFirst);
     }));
 }
 
@@ -1693,7 +2377,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
         return;
     if (m_entries.isEmpty()) {
         QVector<Entry> sorted = found;
-        sortEntries(sorted, m_sort);
+        sortEntries(sorted, m_sort, QLocale(), m_foldersFirst);
         beginInsertRows({}, 0, int(sorted.size()) - 1);
         m_entries = std::move(sorted);
         m_pathIndexDirty = true;
@@ -1701,7 +2385,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
         emit countChanged();
         return;
     }
-    const auto order = before(m_sort);
+    const auto order = before(m_sort, QLocale(), m_foldersFirst);
     for (const Entry &e : found) {
         const int row = int(std::upper_bound(m_entries.begin(), m_entries.end(), e, order) - m_entries.begin());
         beginInsertRows({}, row, row);
@@ -1713,7 +2397,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
 }
 
 bool FolderModel::expandable() const {
-    return !m_path.isEmpty() && !isView(m_path) && !isTrash(m_path) && m_query.isEmpty();
+    return !m_path.isEmpty() && !isView(m_path) && !isTrash(m_path) && m_query.isEmpty() && m_narrow.isEmpty();
 }
 
 QVector<FolderModel::Entry> FolderModel::flatten(const QVector<Entry> &entries, const QHash<QString, QVector<Entry>> &open, int depth) {
@@ -1794,6 +2478,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
     const quint64 generation = m_generation;
     const bool showHidden = m_showHidden;
     const QString sort = m_sort;
+    const bool foldersFirst = m_foldersFirst;
     const QStringList filter = m_filter;
     const QLocale locale;
     const auto latest = m_latest;
@@ -1838,11 +2523,12 @@ void FolderModel::setExpanded(int row, bool expanded) {
         m_pathIndexDirty = true;
         endInsertRows();
         emit countChanged();
-        countFolders(generation);
+        if (!m_loading)
+            countFolders(generation);
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, filter, latest, generation, locale] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, foldersFirst, filter, latest, generation, locale] {
         QString error;
-        auto items = list(folder, showHidden, sort, &error, [&] { return *latest != generation; }, locale);
+        auto items = list(folder, showHidden, sort, &error, [&] { return *latest != generation; }, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
         if (!compiledFilter.empty)
             items.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });

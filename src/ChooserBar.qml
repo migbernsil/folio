@@ -25,11 +25,19 @@ Item {
     // Something else in the window is asking a question: the bar waits
     // for it, rather than answering the app from under it.
     readonly property bool waiting: asking || (!!pane && pane.asking) || (!!host && host.helpVisible)
-    // The selection, or the item under the cursor, as it changes.
-    readonly property var picked: pane ? (pane.paneBackend.folder.selectedCount, pane.selectedPaths()) : []
+    // The selection, or (outside directory mode) the item under the cursor.
+    function picked() {
+        if (!pane || pane.loadedPath !== pane.paneBackend.folder.path)
+            return []
+        return chooser.mode === "directory" ? pane.paneBackend.folder.selectedPaths() : pane.selectedPaths()
+    }
 
     function answer(items) {
         const backend = pane.paneBackend
+        // Wait until the new folder's rows have loaded before confirming a
+        // directory choice, rather than misreading stale rows as empty.
+        if (chooser.mode === "directory" && pane.loadedPath !== backend.folder.path)
+            return
         const paths = chooser.answer(backend.path, items, nameField.text)
         if (paths.length === 0) {
             // Nothing to answer with yet: a folder typed as the name is gone
@@ -104,11 +112,12 @@ Item {
                 nameField.text = path.slice(path.lastIndexOf("/") + 1)
                 root.focusName()
             } else if (chooser.mode === "open") {
-                root.answer(root.picked.includes(path) ? [path].concat(root.picked.filter(p => p !== path)) : [path])
+                const items = root.picked()
+                root.answer(items.includes(path) ? [path].concat(items.filter(p => p !== path)) : [path])
             }
         }
     }
-    Shortcut { sequences: ["Ctrl+Return", "Ctrl+Enter"]; enabled: !root.waiting; onActivated: root.answer(root.picked) }
+    Shortcut { sequences: ["Ctrl+Return", "Ctrl+Enter"]; enabled: !root.waiting; onActivated: root.answer(root.picked()) }
 
     Rectangle {
         id: bar
@@ -134,7 +143,7 @@ Item {
                 Layout.fillWidth: true
                 text: chooser.name
                 placeholderText: qsTr("Name")
-                onAccepted: root.answer(root.picked)
+                onAccepted: root.answer(root.picked())
                 // The field keeps the window's Tab from moving on while it
                 // types, so it moves on itself.
                 Keys.onTabPressed: root.host.moveKeyboard(1)
@@ -151,7 +160,7 @@ Item {
                 primary: true
                 text: chooser.acceptLabel || (chooser.mode.startsWith("save") ? qsTr("Save")
                                             : chooser.mode === "directory" ? qsTr("Choose") : qsTr("Open"))
-                onClicked: root.answer(root.picked)
+                onClicked: root.answer(root.picked())
             }
         }
     }

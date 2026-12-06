@@ -21,8 +21,6 @@
   "%1 has no record of where it came from.": "%1 tiada rekod tentang asal usulnya.",
   "%1 is already under Home.": "%1 sudah berada di dalam Rumah.",
   "%1 is ejected and safe to remove.": "%1 telah dikeluarkan dan selamat untuk ditanggalkan.",
-  "%1 is in use and can't be ejected.": "%1 sedang digunakan dan tidak boleh dikeluarkan.",
-  "%1 is in use and can't be unmounted.": "%1 sedang digunakan dan tidak boleh dinyahlekap.",
   "%1 is no longer there.": "%1 tiada lagi di sana.",
   "%1 isn't a folder.": "%1 bukan folder.",
   "%1 keeps at most %2 characters of a drive's name.": "%1 mengekalkan paling banyak %2 aksara bagi nama pemacu.",
@@ -46,6 +44,7 @@
   "Add or remove one": "Tambah atau buang satu",
   "Add the exported folder, as in nfs://%1/export.": "Tambah folder yang dieksport, seperti nfs://%1/export.",
   "Archive": "Arkib",
+  "Back": "Kembali",
   "Back / ahead 5 seconds": "Undur / maju 5 saat",
   "Back / forward": "Undur / maju",
   "Bigger, smaller or normal tiles and rows": "Jubin dan baris lebih besar, lebih kecil atau biasa",
@@ -70,9 +69,11 @@
   "Cancel": "Batal",
   "Check the server": "Semak pelayan",
   "Choose": "Pilih",
+  "Clear Recents": "Kosongkan Terkini",
+  "Clear queue": "Kosongkan Giliran",
+  "Clear what waits behind it": "Kosongkan yang menunggu di belakangnya",
   "Close": "Tutup",
   "Close the right pane": "Tutup anak tetingkap kanan",
-  "Close the window": "Tutup tetingkap",
   "Close this pane": "Tutup anak tetingkap ini",
   "Columns, list or grid": "Lajur, senarai atau grid",
   "Compress": "Mampatkan",
@@ -87,12 +88,21 @@
   "Connecting to %1…": "Menyambung ke %1…",
   "Copied %1, but couldn't remove the original.": "%1 disalin, tetapi yang asal tidak dapat dibuang.",
   "Copy": "Salin",
+  "Copy %1 to %2": "Salin %1 ke %2",
+  "Copy %Ln items to %1": {
+    "other": "Salin %Ln item ke %1"
+  },
   "Copy Path": "Salin Laluan",
   "Copy the path as text": "Salin laluan sebagai teks",
+  "Copy to %1": "Salin ke %1",
   "Copy, cut, paste": "Salin, potong, tampal",
   "Copying %1: %2 of %3…": "Menyalin %1: %2 daripada %3…",
+  "Copying %1…": "Menyalin %1…",
   "Copying %L1 of %Ln items…": {
     "other": "Menyalin %L1 daripada %Ln item…"
+  },
+  "Copying %Ln items: %1 of %2…": {
+    "other": "Menyalin %Ln item: %1 daripada %2…"
   },
   "Copying %Ln items…": {
     "other": "Menyalin %Ln item…"
@@ -101,6 +111,7 @@
   "Could not open file": "Tidak dapat membuka fail",
   "Couldn't burn %1 to %2": "Tidak dapat membakar %1 ke %2",
   "Couldn't burn %1 to %2. %3": "Tidak dapat membakar %1 ke %2. %3",
+  "Couldn't clear Recents.": "Tidak dapat mengosongkan Terkini.",
   "Couldn't compress: %1": "Tidak dapat memampatkan: %1",
   "Couldn't connect to %1: %2": "Tidak dapat menyambung ke %1: %2",
   "Couldn't copy %1.": "Tidak dapat menyalin %1.",
@@ -117,10 +128,12 @@
   "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.": "Tidak dapat mengekstrak %1: ia rosak, atau bukan arkib yang boleh dibaca oleh Folio.",
   "Couldn't extract %1: it's protected by a password.": "Tidak dapat mengekstrak %1: ia dilindungi oleh kata laluan.",
   "Couldn't format %1. %2": "Tidak dapat memformat %1. %2",
+  "Couldn't import pins to %1.": "Tidak dapat mengimport pin ke %1.",
   "Couldn't list this archive.": "Tidak dapat menyenaraikan arkib ini.",
   "Couldn't make %1 executable.": "Tidak dapat menjadikan %1 boleh laksana.",
   "Couldn't make %1 not executable.": "Tidak dapat menjadikan %1 tidak boleh laksana.",
   "Couldn't make %1 the default app for %2: %3": "Tidak dapat menjadikan %1 aplikasi lalai untuk %2: %3",
+  "Couldn't mount %1: %2": "Tidak dapat melekap %1: %2",
   "Couldn't move %1 to the trash to replace it: %2": "Tidak dapat mengalihkan %1 ke tong sampah untuk menggantikannya: %2",
   "Couldn't move %1 to the trash: %2": "Tidak dapat mengalihkan %1 ke tong sampah: %2",
   "Couldn't move to the trash: %1": "Tidak dapat mengalihkan ke tong sampah: %1",
@@ -133,6 +146,7 @@
   "Couldn't remove %1.": "Tidak dapat membuang %1.",
   "Couldn't rename %1.": "Tidak dapat menamakan semula %1.",
   "Couldn't save the hidden folders to %1.": "Tidak dapat menyimpan folder tersembunyi ke %1.",
+  "Couldn't save the pin order to %1.": "Tidak dapat menyimpan susunan sematan ke %1.",
   "Couldn't save the pin to %1.": "Tidak dapat menyimpan pin ke %1.",
   "Couldn't start a terminal: xdg-terminal-exec isn't installed.": "Tidak dapat memulakan terminal: xdg-terminal-exec tidak dipasang.",
   "Couldn't unmount %1: %2": "Tidak dapat menyahlekap %1: %2",
@@ -199,6 +213,8 @@
   },
   "Folder · Empty": "Folder · Kosong",
   "Folders can't be made here.": "Folder tidak boleh dibuat di sini.",
+  "Folders first": "Folder dahulu",
+  "Folders mixed in": "Folder bercampur",
   "Folio can't make that kind of drive.": "Folio tidak dapat membuat pemacu jenis itu.",
   "For Linux only, keeping Linux's permissions.": "Untuk Linux sahaja, mengekalkan kebenaran Linux.",
   "Format": "Format",
@@ -207,6 +223,7 @@
   "Formatted %1.": "%1 diformat.",
   "Formatting %1…": "Memformat %1…",
   "Format…": "Format…",
+  "Forward": "Maju",
   "Free space": "Ruang kosong",
   "GVfs gave no local folder for the mount": "GVfs tidak memberikan folder tempatan untuk pelekap",
   "Go home": "Pergi ke Rumah",
@@ -227,10 +244,20 @@
   "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.": "Penggabungan menambahkan kandungan folder ini ke folder di sana. Item yang sama nama di dalamnya akan diganti, dan item yang diganti akan dipindahkan ke tong sampah.",
   "Modified": "Diubah suai",
   "Mount": "Lekap",
+  "Move %1 to %2": "Alih %1 ke %2",
+  "Move %Ln items to %1": {
+    "other": "Alih %Ln item ke %1"
+  },
+  "Move Down": "Alih ke Bawah",
+  "Move Up": "Alih ke Atas",
+  "Move some and copy others to %1": "Pindah sebahagian dan salin selebihnya ke %1",
   "Move the selection": "Gerakkan pilihan",
+  "Move to %1": "Pindah ke %1",
   "Move to the trash": "Pindahkan ke tong sampah",
+  "Move without changing the selection": "Alih tanpa mengubah pilihan",
   "Moved only part of %1: %2": "Hanya sebahagian daripada %1 dipindahkan: %2",
   "Moving %1: %2 of %3…": "Memindahkan %1: %2 daripada %3…",
+  "Moving %1…": "Memindahkan %1…",
   "Moving %L1 of %Ln items to the trash…": {
     "other": "Memindahkan %L1 daripada %Ln item ke tong sampah…"
   },
@@ -239,6 +266,9 @@
   },
   "Moving %Ln items to the trash…": {
     "other": "Memindahkan %Ln item ke tong sampah…"
+  },
+  "Moving %Ln items: %1 of %2…": {
+    "other": "Memindahkan %Ln item: %1 daripada %2…"
   },
   "Moving %Ln items…": {
     "other": "Memindahkan %Ln item…"
@@ -252,8 +282,10 @@
   "Newest first": "Terbaharu dahulu",
   "Next (%1)": "Seterusnya (%1)",
   "Next or previous sort order": "Tertib isih seterusnya atau sebelumnya",
+  "Next: %1": "Seterusnya: %1",
   "No USB drives or SD cards": "Tiada pemacu USB atau kad SD",
   "No app is set up to open %1.": "Tiada aplikasi ditetapkan untuk membuka %1.",
+  "No applications found.": "Tiada aplikasi ditemui.",
   "No matches": "Tiada padanan",
   "No preview for this type. Press ⏎ to open it.": "Tiada pratonton untuk jenis ini. Tekan ⏎ untuk membukanya.",
   "Nothing matches “%1”": "Tiada yang sepadan dengan “%1”",
@@ -272,6 +304,7 @@
   "Opening %1…": "Membuka %1…",
   "Opens with": "Dibuka dengan",
   "Original location": "Lokasi asal",
+  "Other Application…": "Aplikasi Lain…",
   "Page %1 of %2": "Halaman %1 daripada %2",
   "Password": "Kata laluan",
   "Paste": "Tampal",
@@ -344,6 +377,7 @@
   "Scroll": "Tatal",
   "Search %1": "Cari %1",
   "Search %1 and below": "Cari dalam %1 dan subfoldernya",
+  "Search applications": "Cari aplikasi",
   "Search by extension, alone or after a name": "Cari mengikut sambungan, bersendirian atau selepas nama",
   "Search this folder and below": "Cari dalam folder ini dan subfoldernya",
   "Searching…": "Mencari…",
@@ -358,8 +392,11 @@
   "Show as columns": "Paparkan sebagai lajur",
   "Show as grid": "Paparkan sebagai grid",
   "Show as list": "Paparkan sebagai senarai",
+  "Show fewer": "Tunjuk kurang",
   "Show hidden files": "Paparkan fail tersembunyi",
   "Show in Home": "Tunjukkan dalam Laman Utama",
+  "Show only what matches, as you type": "Tunjuk hanya yang sepadan semasa anda menaip",
+  "Show the whole queue": "Tunjuk keseluruhan giliran",
   "Show these shortcuts": "Paparkan pintasan ini",
   "Sidebar, panes and details": "Bar sisi, anak tetingkap dan butiran",
   "Sign in": "Log masuk",
@@ -382,6 +419,7 @@
   "Stopped extracting; nothing was extracted.": "Berhenti mengekstrak; tiada apa-apa diekstrak.",
   "Stopped extracting; only part was extracted.": "Berhenti mengekstrak; hanya sebahagian diekstrak.",
   "Stopped partway: part of %1 is restored, to %2.": "Berhenti di tengah jalan: sebahagian daripada %1 telah dipulihkan ke %2.",
+  "Take out of the queue": "Keluarkan daripada giliran",
   "Target": "Sasaran",
   "That drive is gone.": "Pemacu tersebut sudah tiada.",
   "The drive couldn't be opened.": "Pemacu itu tidak dapat dibuka.",
@@ -444,6 +482,9 @@
   "Works with Mac, Windows and Linux, and holds big files.": "Berfungsi dengan Mac, Windows dan Linux, serta boleh menyimpan fail besar.",
   "You don't have permission to open this folder.": "Anda tidak mempunyai kebenaran untuk membuka folder ini.",
   "Zoom in / out": "Zum masuk / keluar",
+  "and %Ln more": {
+    "other": "dan %Ln lagi"
+  },
   "click": "klik",
   "data not yet available": "data belum tersedia",
   "drag on empty space": "seret pada ruang kosong",
@@ -451,6 +492,7 @@
   "incorrect password": "kata laluan salah",
   "invalid file format": "format fail tidak sah",
   "right-click": "klik kanan",
+  "type a name": "taip nama",
   "unknown error": "ralat tidak diketahui",
   "unsupported security scheme": "skim keselamatan tidak disokong",
   "“%1” already exists in %2.": "“%1” sudah wujud dalam %2."

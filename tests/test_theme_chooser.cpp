@@ -173,7 +173,8 @@ private slots:
     {
         QCOMPARE(Theme::textScaleFor(11), 1.0);
         QCOMPARE(Theme::textScaleFor(13.2), 1.2);
-        QCOMPARE(Theme::textScaleFor(40), 1.5);
+        QCOMPARE(Theme::textScaleFor(22), 2.0);
+        QCOMPARE(Theme::textScaleFor(40), 2.0);
         QCOMPARE(Theme::textScaleFor(4), 0.75);
         QCOMPARE(Theme::textScaleFor(-1), 1.0);
 
@@ -224,9 +225,8 @@ private slots:
     }
 
     // `omarchy display text size` writes `[font] base-size` to
-    // ~/.config/omarchy/shell.toml (12px = 1.0) via atomic rename and updates
-    // the desktop portal's text-scaling-factor alongside it without touching
-    // qtengine's fixed font size. Folio follows both live without double-scaling.
+    // ~/.config/omarchy/shell.toml (12px = 1.0) via atomic rename without
+    // changing the platform's font size. Folio follows that file live.
     void themeFollowsOmarchyTextSize()
     {
         QTemporaryDir config;
@@ -241,8 +241,13 @@ private slots:
         QCOMPARE(Theme::shellTextScale(probe), 1.25);
         write(probe, "[font]\nbase-size = 9\n");
         QCOMPARE(Theme::shellTextScale(probe), 0.75);
+        // Omarchy's top stop (20px) is not clipped, and larger sizes clamp at 2.0x.
         write(probe, "[font]\nbase-size = 20\n");
-        QCOMPARE(Theme::shellTextScale(probe), 1.5);
+        QVERIFY(qFuzzyCompare(Theme::shellTextScale(probe), 20.0 / 12.0));
+        write(probe, "[font]\nbase-size = 24\n");
+        QCOMPARE(Theme::shellTextScale(probe), 2.0);
+        write(probe, "[font]\nbase-size = 30\n");
+        QCOMPARE(Theme::shellTextScale(probe), 2.0);
         write(probe, "[font]\nbase-size = 5\n");
         QCOMPARE(Theme::shellTextScale(probe), 0.75);
 
@@ -275,22 +280,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 0.75, 2000);
         QCOMPARE(QGuiApplication::font().pixelSize(), qRound(13 * 0.75));
 
-        // Portal text-scaling-factor must not double-scale while shell.toml sets base-size.
-        theme.portalSettingChanged("org.gnome.desktop.interface", "text-scaling-factor", QDBusVariant(1.25));
-        // Negative invariant: wait past Theme's 80 ms m_fontDebounce timer.
-        QTest::qWait(150);
-        QCOMPARE(theme.textScale(), 0.75);
-
-        // Removing both user and theme base-size falls back to the portal scale.
+        // Removing both user and theme base-size returns to the platform font size.
         QFile::remove(themeDir + "/theme/shell.toml");
         write(tmp, "[font]\n");
         QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
-        const qreal expectedPortal = Theme::textScaleFor((basePoints > 0 ? basePoints : 11.0) * 1.25);
-        QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(theme.textScale(), expectedPortal), 2000);
-
-        // Double-wrapped QDBusVariant (as Settings.Read returns) and reset to 1.0.
-        theme.portalSettingChanged("org.gnome.desktop.interface", "text-scaling-factor",
-                                   QDBusVariant(QVariant::fromValue(QDBusVariant(1.0))));
         QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(theme.textScale(), defaultScale), 2000);
 
         // UI glyphs scale with theme.textScale unless opted out (`scaled: false`).
@@ -309,6 +302,20 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.5, 2000);
         QCOMPARE(glyph->implicitWidth(), 27.0);
         QCOMPARE(glyph->implicitHeight(), 27.0);
+        QCOMPARE(fixedGlyph->implicitWidth(), 76.0);
+
+        // Omarchy's 20px stop and 2.0x cap (24px) both scale live.
+        write(tmp, "[font]\nbase-size = 20\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(theme.textScale(), 20.0 / 12.0), 2000);
+        QCOMPARE(QGuiApplication::font().pixelSize(), qRound(13 * (20.0 / 12.0)));
+
+        write(tmp, "[font]\nbase-size = 24\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 2.0, 2000);
+        QCOMPARE(QGuiApplication::font().pixelSize(), 26);
+        QCOMPARE(glyph->implicitWidth(), 36.0);
+        QCOMPARE(glyph->implicitHeight(), 36.0);
         QCOMPARE(fixedGlyph->implicitWidth(), 76.0);
     }
 
@@ -581,15 +588,16 @@ private slots:
         QCOMPARE(request.answer(here, {sub}, {}), QStringList());
         QCOMPARE(request.answer(here, {}, {}), QStringList());
 
-        // Folders: the one shown, since the cursor always rests on one inside
-        // it; only several picked at once are a choice of their own.
+        // Folders: an explicit selection wins; with no folder selected, use
+        // the one shown. Files and other non-folders do not count as choices.
         request.directory = true;
         QCOMPARE(request.answer(here, {a, sub, dir.filePath("sub/deeper")}, {}), QStringList({sub, dir.filePath("sub/deeper")}));
-        QCOMPARE(request.answer(here, {sub}, {}), QStringList({here}));
+        QCOMPARE(request.answer(here, {sub}, {}), QStringList({sub}));
         request.multiple = false;
-        QCOMPARE(request.answer(here, {a, sub, dir.filePath("sub/deeper")}, {}), QStringList({here}));
-        QCOMPARE(request.answer(here, {sub}, {}), QStringList({here}));
+        QCOMPARE(request.answer(here, {a, sub, dir.filePath("sub/deeper")}, {}), QStringList({sub}));
+        QCOMPARE(request.answer(here, {sub}, {}), QStringList({sub}));
         QCOMPARE(request.answer(here, {a}, {}), QStringList({here}));
+        QCOMPARE(request.answer(here, {}, {}), QStringList({here}));
         QCOMPARE(request.answer("recent:", {}, {}), QStringList());
 
         // Saving: the folder shown and the name typed, which the user (only)
@@ -680,9 +688,9 @@ private slots:
         };
         model.setFilter({"*.png"});
         model.setPath(dir.path());
-        QTRY_COMPARE(listed(), QStringList({"sub", "a.png", "b.PNG"}));
+        QTRY_COMPARE(listed(), QStringList({"a.png", "b.PNG", "sub"}));
         model.setFilter({"image/jpeg", "text/plain"});
-        QTRY_COMPARE(listed(), QStringList({"sub", "c.txt", "d.jpg"}));
+        QTRY_COMPARE(listed(), QStringList({"c.txt", "d.jpg", "sub"}));
         model.setFilter({});
         QTRY_COMPARE(listed().size(), 5);
     }
@@ -751,7 +759,7 @@ private slots:
         Theme theme(home.filePath("theme"));
         Places places(home.path());
         Plugins plugged("en", {plugins.path()}, home.filePath("folio.conf"));
-        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        Thumbnails thumbnails(plugins.filePath("cache"), {home.filePath("none")});
         QQmlEngine engine;
         engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
         engine.addImageProvider("plugin-icon", new PluginIconProvider);
@@ -806,7 +814,7 @@ private slots:
         request.filter = 0;
         QQuickWindow *window = open(request);
         QVERIFY(window);
-        QTRY_COMPARE(listed(window), QStringList({"sub", "b.png", "c.png"}));
+        QTRY_COMPARE(listed(window), QStringList({"b.png", "c.png", "sub"}));
         // The columns show a file's details as a column after it, and the
         // details offer no way to open the file in its app instead.
         const auto column = [&]() -> QQuickItem * {
@@ -820,9 +828,7 @@ private slots:
             find(window->contentItem());
             return found;
         };
-        // On the folder, there's what's inside it instead.
-        QVERIFY(!column());
-        QTest::keyClick(window, Qt::Key_Down);
+        // On a file (row 0, b.png), the details column shows without an Open button.
         QTRY_VERIFY(column() && column()->isVisible());
         {
             QQuickItem *open = nullptr;
@@ -837,6 +843,14 @@ private slots:
             QTRY_VERIFY((find(column()), open));
             QVERIFY(!open->isVisible());
         }
+        // Stepping down onto the folder (sub) replaces the details with its contents.
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_VERIFY(!column());
+        // Step back up to b.png and press Return to choose it.
+        QTest::keyClick(window, Qt::Key_Up);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_VERIFY(column() && column()->isVisible());
         QPointer<QQuickWindow> closing(window);
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("b.png")}}}));
@@ -849,14 +863,14 @@ private slots:
         request.filter = 0;
         window = open(request);
         QVERIFY(window);
-        QTRY_COMPARE(listed(window), QStringList({"sub", "b.png", "c.png"}));
+        QTRY_COMPARE(listed(window), QStringList({"b.png", "c.png", "sub"}));
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Return);
         // Return went to the menu, not to the bar's answer.
         QVERIFY(replies.isEmpty());
-        QTRY_COMPARE(listed(window), QStringList({"sub", "a.txt"}));
+        QTRY_COMPARE(listed(window), QStringList({"a.txt", "sub"}));
         // From a path being typed too: the menu, not the files, takes the
         // arrows and Return.
         QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
@@ -865,7 +879,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Return);
         QVERIFY(replies.isEmpty());
-        QTRY_COMPARE(listed(window), QStringList({"sub", "b.png", "c.png"}));
+        QTRY_COMPARE(listed(window), QStringList({"b.png", "c.png", "sub"}));
         // And from a path typed in the right pane of a split, whose bar
         // leaves the filters to the left one's.
         QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier | Qt::AltModifier);
@@ -877,7 +891,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Return);
         QVERIFY(replies.isEmpty());
-        QTRY_COMPARE(listed(window), QStringList({"sub", "a.txt"}));
+        QTRY_COMPARE(listed(window), QStringList({"a.txt", "sub"}));
         window->close();
         QTRY_COMPARE(replies, (QList<std::pair<uint, QStringList>>{{1, {}}}));
 
@@ -922,6 +936,38 @@ private slots:
         QCOMPARE(cursor(window), QString());
         QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
         QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("pick")}}}));
+
+        // Highlighting a subfolder explicitly returns that subfolder instead
+        // of the parent being browsed (#238).
+        replies.clear();
+        QDir(home.path()).mkpath("pick/sibling");
+        window = open(request);
+        QVERIFY(window);
+        QTRY_COMPARE(listed(window), QStringList({"inner", "sibling"}));
+        QCOMPARE(cursor(window), QString());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(cursor(window), home.filePath("pick/inner"));
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("pick/inner")}}}));
+
+        // If the selected subfolder disappears on reload, do not silently
+        // substitute a sibling folder.
+        replies.clear();
+        QDir(home.path()).mkpath("pick/vanish");
+        window = open(request);
+        QVERIFY(window);
+        QTRY_COMPARE(listed(window), QStringList({"inner", "sibling", "vanish"}));
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(cursor(window), home.filePath("pick/vanish"));
+        QVERIFY(QDir(home.filePath("pick/vanish")).removeRecursively());
+        paneOf(window)->folder()->reload();
+        QTRY_COMPARE(listed(window), QStringList({"inner", "sibling"}));
+        QCOMPARE(cursor(window), QString());
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("pick")}}}));
+        QVERIFY(QDir(home.filePath("pick/sibling")).removeRecursively());
 
         // Saving starts in the name; a name that's taken asks first, and
         // Escape there only stops the asking.
@@ -1096,6 +1142,119 @@ private slots:
         QCOMPARE(ForeignParent::parse("wayland:").kind, ForeignParent::ParsedHandle::Kind::None);
         QCOMPARE(ForeignParent::parse("x11:nothex").kind, ForeignParent::ParsedHandle::Kind::None);
         QCOMPARE(ForeignParent::parse("other:123").kind, ForeignParent::ParsedHandle::Kind::None);
+    }
+
+    void chooserKeepsBothColumnsVisibleAtLargeTextScale_data()
+    {
+        QTest::addColumn<int>("textPixels");
+        QTest::addColumn<bool>("choose");
+        QTest::newRow("chooser-1.5x") << 18 << true;
+        QTest::newRow("chooser-1.0x") << 12 << true;
+        QTest::newRow("window-1.5x") << 18 << false;
+    }
+
+    void chooserKeepsBothColumnsVisibleAtLargeTextScale()
+    {
+        QFETCH(int, textPixels);
+        QFETCH(bool, choose);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("Parent/Current/Selected folder"));
+        write(dir.filePath("Parent/Current/Selected folder/Inside.txt"), "hello");
+        write(dir.filePath("Parent/Current/Notes.txt"), "notes");
+
+        const QString configHome = QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME"));
+        QVERIFY(QDir(configHome).mkpath("omarchy"));
+        write(configHome + "/omarchy/shell.toml", "[font]\nbase-size = " + QByteArray::number(textPixels) + '\n');
+
+        Translator translator(dir.filePath("language"));
+        Theme theme(dir.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), textPixels / 12.0);
+        Places places(dir.path());
+        Plugins plugins("en", {}, dir.filePath("folio.conf"));
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")});
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("plugins", &plugins);
+        Windows windows(&engine, &plugins);
+        ChooserRequest request;
+        request.title = "Open a file";
+        request.folder = dir.filePath("Parent/Current");
+        ChooserDialog dialog(request, ":1.1", [](uint, const QVariantMap &) {});
+        Backend *backend = windows.open(request.folder, {}, choose ? &dialog : nullptr);
+        QVERIFY(backend);
+        auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::topLevelWindows().last());
+        QVERIFY(window);
+        const auto close = qScopeGuard([&] { closeAndFlush(window); });
+        if (!choose)
+            window->resize(875, 600);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowFocused(window));
+        QTRY_VERIFY(window->property("settled").toBool());
+        QCOMPARE(window->width(), 875);
+        QTRY_COMPARE(backend->folder()->count(), 2);
+
+        auto *pane = window->property("activePane").value<QQuickItem *>();
+        QVERIFY(pane);
+        QQuickItem *here = nullptr;
+        for (QQuickItem *item : pane->findChildren<QQuickItem *>()) {
+            if (item->inherits("QQuickListView") && item->property("model").value<QObject *>() == backend->folder()) {
+                here = item;
+                break;
+            }
+        }
+        QVERIFY(here);
+        QQuickItem *viewport = here->parentItem();
+        while (viewport && !viewport->property("contentX").isValid())
+            viewport = viewport->parentItem();
+        QVERIFY(viewport);
+
+        const QString selectedPath = dir.filePath("Parent/Current/Selected folder");
+        const int folderRow = backend->folder()->indexOfPath(selectedPath);
+        QVERIFY(folderRow >= 0);
+        for (int tries = 0; tries <= folderRow && here->property("currentIndex").toInt() < folderRow; ++tries)
+            QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(here->property("currentIndex").toInt(), folderRow);
+        QTRY_VERIFY(here->mapToItem(viewport, QPointF()).x() >= -1);
+
+        QQuickItem *inside = nullptr;
+        for (QQuickItem *item : pane->findChildren<QQuickItem *>()) {
+            if (item->inherits("QQuickListView")) {
+                const auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                if (model && model->path() == selectedPath && item->isVisible()) {
+                    inside = item;
+                    break;
+                }
+            }
+        }
+        QVERIFY(inside);
+        QTRY_VERIFY(qobject_cast<FolderModel *>(inside->property("model").value<QObject *>())->count() == 1);
+        if (choose) {
+            QTRY_VERIFY(inside->mapToItem(viewport, QPointF(inside->width(), 0)).x() <= viewport->width() + 1);
+            if (textPixels == 18) {
+                QCOMPARE(here->width(), std::floor((viewport->width() - 1) / 2.0));
+                // Too narrow for two readable columns (e.g. a narrow split chooser):
+                // keep the preferred scrollable width instead of crushing rows.
+                window->resize(720, 600);
+                QTRY_COMPARE(here->width(), 390.0);
+                window->resize(875, 600);
+                QTRY_COMPARE(here->width(), std::floor((viewport->width() - 1) / 2.0));
+            } else {
+                QCOMPARE(here->width(), 260.0);
+            }
+        } else {
+            QCOMPARE(here->width(), 390.0);
+            QCOMPARE(inside->width(), here->width());
+            QTRY_VERIFY(inside->mapToItem(viewport, QPointF(inside->width(), 0)).x() > viewport->width());
+        }
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(backend->path(), selectedPath);
     }
 
     void columnsScaleDetailsMinimumWidthWithTextScale()
@@ -1477,6 +1636,13 @@ private slots:
             QVERIFY2(!r.err.contains("invalid sort mode"), r.err.constData());
             QVERIFY2(r.err.contains("no such file: /nonexistent/file"), r.err.constData());
         }
+        {
+            const auto r = run({"preview", "--folders-first", "--sort", "modified", "/nonexistent/file"});
+            QVERIFY(r.finished);
+            QCOMPARE(r.code, 1);
+            QVERIFY2(!r.err.contains("unknown option"), r.err.constData());
+            QVERIFY2(r.err.contains("no such file: /nonexistent/file"), r.err.constData());
+        }
     }
 
     void cliPreviewAcceptsBrokenSymlinksAndLoops()
@@ -1839,7 +2005,9 @@ private slots:
         QTRY_VERIFY(f.rightPane->hasActiveFocus());
         QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
 
-        // 3. Clicking a directory in an ancestor column moves focus out of the sidebar back to the pane.
+        // 3. Clicking a directory in an ancestor column selects it in that
+        // column (showing its contents in `inside` without cascading into it)
+        // and moves focus out of the sidebar back to the pane.
         f.rightBackend->navigate(childDir);
         QTRY_COMPARE(f.rightBackend->folder()->count(), 1);
         QMetaObject::invokeMethod(f.sidebar, "focusSidebar");
@@ -1849,7 +2017,8 @@ private slots:
         QQuickItem *parentRow = nullptr;
         QTRY_VERIFY((parentRow = findRowInColumn(dir.path(), parentDir)) != nullptr);
         f.clickInPane(f.rightPane, parentRow);
-        QTRY_COMPARE(f.rightBackend->path(), parentDir);
+        QTRY_COMPARE(f.rightBackend->path(), dir.path());
+        QTRY_COMPARE(f.rightBackend->folder()->selectedPaths(), QStringList({parentDir}));
         QTRY_VERIFY(!f.sidebar->hasActiveFocus());
         QTRY_VERIFY(f.rightPane->hasActiveFocus());
         QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
@@ -1868,6 +2037,71 @@ private slots:
         QVERIFY(!f.leftPane->hasActiveFocus());
         QTest::keyClick(f.window, Qt::Key_Escape);
         QTRY_VERIFY(f.rightPane->hasActiveFocus());
+
+        // 5. Clicking empty space below the rows in an inactive pane's inside
+        // or ancestor column focuses that pane and folder with no selection.
+        const auto findColumn = [&](const QString &folderPath) -> QQuickItem * {
+            return findVisibleItem(f.rightPane, [&](QQuickItem *item) {
+                auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                return model && model->path() == folderPath;
+            });
+        };
+        f.rightBackend->showItem(parentDir);
+        QTRY_COMPARE(f.rightBackend->path(), dir.path());
+        QTRY_COMPARE(f.rightBackend->folder()->selectedPaths(), QStringList({parentDir}));
+
+        QMetaObject::invokeMethod(f.leftPane, "focusView");
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
+        QQuickItem *insideCol = nullptr;
+        QTRY_VERIFY((insideCol = findColumn(parentDir)) != nullptr);
+        const QPoint insideEmpty = insideCol->mapToScene(QPointF(insideCol->width() / 2, insideCol->height() - 40)).toPoint();
+        QTest::mouseClick(f.window, Qt::LeftButton, {}, insideEmpty);
+        QTRY_COMPARE(f.rightBackend->path(), parentDir);
+        QTRY_VERIFY(!f.rightBackend->folder()->loading());
+        QTRY_COMPARE(f.rightPane->property("currentIndex").toInt(), -1);
+        QCOMPARE(f.rightBackend->folder()->selectedCount(), 0);
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.rightPane);
+        QTRY_VERIFY(f.rightPane->hasActiveFocus());
+        QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
+
+        // Reloading the folder after an empty-space click must keep it unselected.
+        {
+            QSignalSpy reloaded(f.rightBackend->folder(), &FolderModel::loaded);
+            f.rightBackend->folder()->reload();
+            QTRY_VERIFY(!reloaded.isEmpty());
+            QTRY_VERIFY(!f.rightBackend->folder()->loading());
+            QCOMPARE(f.rightPane->property("currentIndex").toInt(), -1);
+            QCOMPARE(f.rightBackend->folder()->selectedCount(), 0);
+        }
+
+        // Clicking empty space in an inactive pane's ancestor column focuses it unselected too.
+        QMetaObject::invokeMethod(f.leftPane, "focusView");
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
+        QQuickItem *ancCol = nullptr;
+        QTRY_VERIFY((ancCol = findColumn(dir.path())) != nullptr);
+        const QPoint ancEmpty = ancCol->mapToScene(QPointF(ancCol->width() / 2, ancCol->height() - 40)).toPoint();
+        QTest::mouseClick(f.window, Qt::LeftButton, {}, ancEmpty);
+        QTRY_COMPARE(f.rightBackend->path(), dir.path());
+        QTRY_VERIFY(!f.rightBackend->folder()->loading());
+        QTRY_COMPARE(f.rightPane->property("currentIndex").toInt(), -1);
+        QCOMPARE(f.rightBackend->folder()->selectedCount(), 0);
+        QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.rightPane);
+        QTRY_VERIFY(f.rightPane->hasActiveFocus());
+        QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
+
+        {
+            QSignalSpy reloaded(f.rightBackend->folder(), &FolderModel::loaded);
+            f.rightBackend->folder()->reload();
+            QTRY_VERIFY(!reloaded.isEmpty());
+            QTRY_VERIFY(!f.rightBackend->folder()->loading());
+            QCOMPARE(f.rightPane->property("currentIndex").toInt(), -1);
+            QCOMPARE(f.rightBackend->folder()->selectedCount(), 0);
+        }
+
+        // Down arrow immediately starts selecting from row 0 in that focused folder.
+        QTest::keyClick(f.window, Qt::Key_Down);
+        QTRY_COMPARE(f.rightPane->property("currentIndex").toInt(), 0);
+        QCOMPARE(f.rightBackend->folder()->selectedCount(), 1);
     }
 
     void textScaleLayoutControlsAndFileRow()
@@ -2137,6 +2371,25 @@ private slots:
         QVERIFY(saveTopLeft.y() >= -0.5 && saveTopLeft.y() + saveBtn->height() <= barRect->height() + 0.5);
         QVERIFY(fieldTopLeft.y() >= -0.5 && fieldTopLeft.y() + nameField->height() <= barRect->height() + 0.5);
 
+        // 3. Switch live to textScale == 2.0 (base-size = 24): FileRow, PlainButton,
+        // PlainField, and ChooserBar stay unclipped at the raised cap.
+        write(tmp, "[font]\nbase-size = 24\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 2.0, 2000);
+        QCoreApplication::processEvents();
+
+        fileRow->setProperty("depth", 0);
+        QCoreApplication::processEvents();
+        verifyFileRowFits(760, true, false);
+        verifyFileRowFits(960, true, true);
+        QVERIFY2(chooserBar->property("barHeight").toInt() >= 120,
+                 qPrintable(QString("chooserBar height at 2.0x=%1").arg(chooserBar->property("barHeight").toInt())));
+        QVERIFY(saveBtn->height() >= saveLabel->implicitHeight());
+        const QPointF saveTopLeft2 = saveBtn->mapToItem(barRect, QPointF(0, 0));
+        const QPointF fieldTopLeft2 = nameField->mapToItem(barRect, QPointF(0, 0));
+        QVERIFY(saveTopLeft2.y() >= -0.5 && saveTopLeft2.y() + saveBtn->height() <= barRect->height() + 0.5);
+        QVERIFY(fieldTopLeft2.y() >= -0.5 && fieldTopLeft2.y() + nameField->height() <= barRect->height() + 0.5);
+
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));
     }
 
@@ -2207,16 +2460,19 @@ private slots:
             QtObject {
                 property QtObject fileOps: QtObject {
                     property string busy: ""
+                    property real progress: -1
                     property bool trashFlag: true
                     property int cutCount: 0
                     property var clash: ({ name: "report.pdf", folder: "Documents", merge: false, others: 5 })
                     signal renamed(string from, string to)
                     signal done(string folder, string name)
                     signal failed(string message)
+                    signal asked()
                     signal notice(string notice)
                     signal activateRequested()
                     signal releasing(string root)
                     signal drivesChanged()
+                    signal jobFinished()
                     function inTrash() { return trashFlag }
                     function isCut() { return false }
                     function cancel() {}
@@ -2283,8 +2539,13 @@ private slots:
         QVERIFY(statusBanner && trashBanner);
         QCOMPARE(statusBanner->height(), 40.0);
         QCOMPARE(trashBanner->height(), 48.0);
+        QQuickItem *progressBar = statusBanner->findChild<QQuickItem *>("progressBar");
+        QQuickItem *progressFill = statusBanner->findChild<QQuickItem *>("progressFill");
+        QQuickItem *indeterminateFill = statusBanner->findChild<QQuickItem *>("indeterminateFill");
+        QVERIFY(progressBar && progressFill && indeterminateFill);
+        QVERIFY(!progressBar->isVisible());
 
-        // Switch to busy + Cancel banner at textScale == 1.0.
+        // Switch to busy + Cancel banner at textScale == 1.0: indeterminate bar shows while progress < 0.
         backend.dismissMessage();
         mockFileOps->setProperty("busy", QStringLiteral("Copying 42 files…"));
         backend.showNotice(QStringLiteral("Copying 42 files…"));
@@ -2292,6 +2553,16 @@ private slots:
         QQuickItem *cancelBtn = findButton(pane, "Cancel");
         QVERIFY(cancelBtn);
         QCOMPARE(cancelBtn->height(), 28.0);
+        QVERIFY(progressBar->isVisible());
+        QVERIFY(indeterminateFill->isVisible());
+        QVERIFY(!progressFill->isVisible());
+
+        // Determinate progress switches from indeterminate sweep to filled width.
+        mockFileOps->setProperty("progress", 0.5);
+        QCoreApplication::processEvents();
+        QVERIFY(progressFill->isVisible());
+        QVERIFY(!indeterminateFill->isVisible());
+        QTRY_VERIFY(qAbs(progressFill->width() - std::round(progressBar->width() * 0.5)) <= 1.0);
 
         // Switch live to textScale == 1.5 (base-size = 18).
         const QString tmp = dir.filePath("shell.tmp");
@@ -2307,11 +2578,12 @@ private slots:
         QVERIFY(cancelBtn->height() >= cancelLabel->implicitHeight());
         QVERIFY2(statusBanner->height() >= 60.0, qPrintable(QString("statusBanner height=%1").arg(statusBanner->height())));
         const QPointF cancelPos = cancelBtn->mapToItem(statusBanner, QPointF(0, 0));
-        QVERIFY(cancelPos.y() >= -0.5 && cancelPos.y() + cancelBtn->height() <= statusBanner->height() + 0.5);
+        QVERIFY(cancelPos.y() >= -0.5 && cancelPos.y() + cancelBtn->height() <= progressBar->y() + 0.5);
 
-        // Message banner & Dismiss IconButton (54px at 1.5x) fit inside statusBanner.
+        // Message banner & Dismiss IconButton (54px at 1.5x) fit inside statusBanner, and progressBar hides.
         backend.showMessage("Permission denied while opening folder");
         QCoreApplication::processEvents();
+        QVERIFY(!progressBar->isVisible());
         dismissBtn = findButton(pane, "Dismiss");
         QVERIFY(dismissBtn);
         QQuickItem *bannerText = findVisibleItem(statusBanner, [](QQuickItem *it) {
@@ -2661,10 +2933,13 @@ private slots:
         verifyDialogButtonsFit(formatDlg, {QStringLiteral("Cancel"), QStringLiteral("Format")});
         QMetaObject::invokeMethod(formatDlg, "close");
 
-        // 3. PreviewWindow header bar at 1.5x holds its 2-line title/summary and IconButtons without clipping.
+        // 3. PreviewWindow header bar at 1.5x and 2.0x holds its 2-line title/summary
+        // and IconButtons without vertical clipping or horizontal overlap (even at minimumWidth).
+        write(dir.filePath("folder/second.txt"), "second");
         Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")});
         Previewer previewer;
         previewer.start(dir.filePath("folder/sample.txt"), false, "name");
+        QTRY_COMPARE(previewer.count(), 2);
         QmlTestHost previewHost(&thumbnails, false);
         previewHost.setContextProperty("translator", &translator);
         previewHost.setContextProperty("theme", &theme);
@@ -2680,6 +2955,37 @@ private slots:
         QVERIFY(headerBar->height() >= openBtn->height());
         QQuickItem *headerRow = openBtn->parentItem();
         QVERIFY(headerBar->height() >= headerRow->implicitHeight());
+
+        write(tmp, "[font]\nbase-size = 24\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 2.0, 2000);
+        previewWin->resize(previewWin->minimumWidth(), previewWin->minimumHeight());
+        QTRY_COMPARE(headerBar->width(), qreal(previewWin->minimumWidth()));
+        QCoreApplication::processEvents();
+        QVERIFY2(headerBar->height() >= 120.0, qPrintable(QString("PreviewWindow header height at 2.0x=%1").arg(headerBar->height())));
+        QVERIFY(headerBar->height() >= openBtn->height());
+        QVERIFY(headerBar->height() >= headerRow->implicitHeight());
+        QList<QQuickItem *> visibleChildren;
+        for (QQuickItem *child : headerRow->childItems())
+            if (child->isVisible() && child->width() > 0)
+                visibleChildren << child;
+        std::sort(visibleChildren.begin(), visibleChildren.end(),
+                  [](QQuickItem *a, QQuickItem *b) { return a->x() < b->x(); });
+        // Title column stays visible with positive width alongside the 4 action buttons.
+        QVERIFY(visibleChildren.size() >= 5);
+        QVERIFY(headerRow->childItems().first()->width() > 0);
+        for (int i = 0; i < visibleChildren.size(); ++i) {
+            const QQuickItem *item = visibleChildren.at(i);
+            const QPointF tl = item->mapToItem(headerBar, QPointF(0, 0));
+            const QPointF br = item->mapToItem(headerBar, QPointF(item->width(), item->height()));
+            QVERIFY2(tl.x() >= -0.5 && br.x() <= headerBar->width() + 0.5,
+                     qPrintable(QString("header child %1 overflows width %2").arg(i).arg(headerBar->width())));
+            if (i > 0) {
+                const QQuickItem *prev = visibleChildren.at(i - 1);
+                QVERIFY2(prev->x() + prev->width() <= item->x() + 0.5,
+                         qPrintable(QString("header children %1 and %2 overlap").arg(i - 1).arg(i)));
+            }
+        }
 
         warnings << previewHost.warnings;
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));

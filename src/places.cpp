@@ -5,24 +5,20 @@
 
 #include <QCollator>
 #include <QDir>
+#include <QEventLoopLocker>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QSaveFile>
 #include <QUrl>
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QtConcurrent>
-#include <QPointer>
 #include <algorithm>
 #include <memory>
-
-// GIO's headers use `signals` as a struct member, which Qt defines as a
-// keyword.
-#undef signals
-#include <gio/gio.h>
-#define signals Q_SIGNALS
 
 namespace {
 
@@ -50,35 +46,30 @@ QString displayName(const QString &name) {
     return name == "omarchy" ? QStringLiteral("Omarchy") : name;
 }
 
-struct BookmarkLine {
-    QString localPath;
-    // Everything from the first space after the URI onward, preserved verbatim
-    // (including any trailing spaces in the label) when rewriting.
-    QString labelSuffix;
-};
+FolioBookmark makeBookmark(const QString &uri, const QString &label) {
+    const QUrl url(uri);
+    if (!url.isValid() || url.scheme().isEmpty())
+        return {};
+    return {uri, url.isLocalFile() ? QDir::cleanPath(url.toLocalFile()) : QString(), label};
+}
 
-BookmarkLine parseBookmarkLine(const QString &line) {
+FolioBookmark parseBookmarkLine(const QString &line) {
     qsizetype start = 0;
     while (start < line.size() && line.at(start).isSpace())
         ++start;
     if (start == line.size())
         return {};
     const qsizetype space = line.indexOf(QLatin1Char(' '), start);
-    const QUrl url((space < 0 ? line.mid(start) : line.mid(start, space - start)).trimmed());
-    if (!url.isLocalFile())
-        return {};
-    return {QDir::cleanPath(url.toLocalFile()), space < 0 ? QString() : line.mid(space)};
+    const QString uri = (space < 0 ? line.mid(start) : line.mid(start, space - start)).trimmed();
+    return makeBookmark(uri, space < 0 ? QString() : line.mid(space).trimmed());
 }
 
-// Reads bookmark lines ("file:///path Label") into pinned entries, leaving
-// out folders already listed under Home and missing folders.
-QVariantList parseBookmarks(const QStringList &lines, const QString &home, const QStringList &hidden) {
+// Reads Folio-owned bookmarks into sidebar pins. Remote addresses are
+// retained for plugins, but only local folders can be shown as pins today.
+QVariantList parseBookmarks(const QList<FolioBookmark> &bookmarks, const QString &home, const QStringList &hidden) {
     QVariantList pinned;
     QStringList seen;
-    for (const QString &raw : lines) {
-        const BookmarkLine entry = parseBookmarkLine(raw);
-        // Remote bookmarks (sftp://, smb://) stay in the file for GTK, but
-        // only local folders are pinned here for now.
+    for (const FolioBookmark &entry : bookmarks) {
         if (entry.localPath.isEmpty())
             continue;
         // Home's visible folders are already under Home; Omarchy also seeds
@@ -87,77 +78,17 @@ QVariantList parseBookmarks(const QStringList &lines, const QString &home, const
             || !QFileInfo(entry.localPath).isDir())
             continue;
         seen << entry.localPath;
-        const QString label = entry.labelSuffix.trimmed();
+        const QString label = entry.label.trimmed();
         pinned << QVariantMap{{"name", label.isEmpty() ? displayName(QFileInfo(entry.localPath).fileName()) : label},
                               {"path", entry.localPath}, {"icon", "folder"}};
     }
     return pinned;
 }
 
-// Visits every GIO mount that has a local root path, stopping early when `fn`
-// returns false. The monitor is kept: let go of, it's made again on the next
-// call, asking each of GVfs's volume monitors for its mounts over D-Bus.
-template <typename Fn>
-void forEachGMount(Fn &&fn) {
-    static GVolumeMonitor *const monitor = g_volume_monitor_get();
-    GList *mounts = g_volume_monitor_get_mounts(monitor);
-    for (GList *l = mounts; l; l = l->next) {
-        GMount *gmount = G_MOUNT(l->data);
-        GFile *root = g_mount_get_root(gmount);
-        char *rootPath = g_file_get_path(root);
-        bool keepGoing = true;
-        if (rootPath) {
-            keepGoing = fn(QString::fromUtf8(rootPath), gmount);
-            g_free(rootPath);
-        }
-        g_object_unref(root);
-        if (!keepGoing)
-            break;
-    }
-    g_list_free_full(mounts, g_object_unref);
-}
-
-// GIO's mount at `path`, with a reference for the caller, or null when GIO
-// doesn't list one there (a drive only fstab knows of, which a user can't
-// unmount anyway).
-GMount *mountAt(const QString &path) {
-    GMount *found = nullptr;
-    forEachGMount([&](const QString &rootPath, GMount *gmount) {
-        if (rootPath != path)
-            return true;
-        found = G_MOUNT(g_object_ref(gmount));
-        return false;
-    });
-    return found;
-}
-
-// What an eject or unmount needs to report back once GIO is done. The
-// sidebar can be gone by then, so it's held by a guard.
-struct Release {
-    QPointer<Places> places;
-    QString name;
-    bool eject;
-};
-
-void released(GObject *source, GAsyncResult *result, gpointer data) {
-    std::unique_ptr<Release> release(static_cast<Release *>(data));
-    GError *error = nullptr;
-    const bool ok = release->eject ? g_mount_eject_with_operation_finish(G_MOUNT(source), result, &error)
-                                   : g_mount_unmount_with_operation_finish(G_MOUNT(source), result, &error);
-    if (Places *places = release->places.data()) {
-        if (ok) {
-            places->refresh();
-        } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_BUSY)) {
-            emit places->failed(release->eject ? Places::tr("%1 is in use and can't be ejected.").arg(release->name)
-                                               : Places::tr("%1 is in use and can't be unmounted.").arg(release->name));
-        } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED)) {
-            const QString why = QString::fromUtf8(error ? error->message : "");
-            emit places->failed(release->eject ? Places::tr("Couldn't eject %1: %2").arg(release->name, why)
-                                               : Places::tr("Couldn't unmount %1: %2").arg(release->name, why));
-        }
-    }
-    if (error)
-        g_error_free(error);
+// Whether `device` is a real block device (not loop, zram, or a USB bus node).
+bool isBlockDevice(const QString &device) {
+    return device.startsWith("/dev/") && !device.startsWith("/dev/loop")
+           && !device.startsWith("/dev/zram") && !device.startsWith("/dev/bus/");
 }
 
 // Whether a mount could be a physical drive to show in the sidebar: a real
@@ -166,9 +97,43 @@ void released(GObject *source, GAsyncResult *result, gpointer data) {
 bool isPhysicalMount(const QString &root, const QString &device, const QString &type) {
     static const QStringList pseudo{"tmpfs", "devtmpfs", "squashfs", "overlay", "ramfs", "fuse.portal",
                                     "fuse.gvfsd-fuse", "efivarfs", "autofs"};
-    const bool block = device.startsWith("/dev/") && !device.startsWith("/dev/loop")
-                       && !device.startsWith("/dev/zram");
-    return block && !Disks::isSystemMount(root) && !pseudo.contains(type);
+    return isBlockDevice(device) && !Disks::isSystemMount(root) && !pseudo.contains(type);
+}
+
+// Whether two device paths name the same block device (directly, or through
+// symlinks such as /dev/mapper/luks-... -> /dev/dm-1).
+bool sameDevice(const QString &a, const QString &b) {
+    if (a.isEmpty() || b.isEmpty())
+        return false;
+    if (a == b)
+        return true;
+    const QString ca = QFileInfo(a).canonicalFilePath();
+    const QString cb = QFileInfo(b).canonicalFilePath();
+    return !ca.isEmpty() && !cb.isEmpty() && ca == cb;
+}
+
+// Whether a volume is mounted anywhere the system itself lives (or is the root
+// device itself).
+bool isSystemVolume(const Disk::Volume &volume, const QString &systemDevice) {
+    if (!systemDevice.isEmpty() && sameDevice(volume.device, systemDevice))
+        return true;
+    return std::any_of(volume.mounts.begin(), volume.mounts.end(),
+                       [](const QString &m) { return Disks::isSystemMount(QDir::cleanPath(m)); });
+}
+
+QString shortestMount(QStringList mounts) {
+    if (mounts.isEmpty())
+        return {};
+    std::sort(mounts.begin(), mounts.end(), [](const QString &a, const QString &b) { return a.size() < b.size(); });
+    return QDir::cleanPath(mounts.first());
+}
+
+// Distinguishes two filesystems that may reuse the same dm-N object path on
+// the same disk (e.g. locking one LUKS partition and unlocking another).
+QString volumeKeyFor(const Disk::Volume &volume) {
+    if (volume.cryptoBacking.isEmpty() && volume.uuid.isEmpty())
+        return {};
+    return volume.cryptoBacking + '\n' + volume.uuid;
 }
 
 } // namespace
@@ -177,7 +142,6 @@ Places::Places(const QString &home, QObject *parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_realHome(home.isEmpty()) {
     // Drives get plugged in and folders come and go: a gentle poll keeps
     // the sidebar honest without any background service.
-    m_systemDevice = QString::fromUtf8(QStorageInfo::root().device());
     connect(&m_mounts, &QFutureWatcherBase::finished, this, &Places::mountsRead);
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
@@ -262,6 +226,10 @@ QString Places::configPath() const {
 }
 
 QString Places::bookmarksPath() const {
+    return configPath() + "/folio/bookmarks.json";
+}
+
+QString Places::legacyBookmarksPath() const {
     return configPath() + "/gtk-3.0/bookmarks";
 }
 
@@ -341,52 +309,141 @@ void Places::renamed(const QString &from, const QString &to) {
     if (!before.isEmpty() && !after.isEmpty() && before != after && QFileInfo(after).isDir()) {
         const QString beforePrefix = before.endsWith('/') ? before : before + '/';
         const QString afterPrefix = after.endsWith('/') ? after : after + '/';
-        QStringList lines = readBookmarkLines();
-        bool moved = false;
-        for (QString &line : lines) {
-            const BookmarkLine entry = parseBookmarkLine(line);
-            if (entry.localPath.isEmpty())
-                continue;
-            QString updated;
-            if (entry.localPath == before)
-                updated = after;
-            else if (entry.localPath.startsWith(beforePrefix))
-                updated = afterPrefix + entry.localPath.mid(beforePrefix.size());
-            else
-                continue;
-            line = QString::fromUtf8(QUrl::fromLocalFile(updated).toEncoded()) + entry.labelSuffix;
-            moved = true;
+        bool readable = false;
+        QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+        if (!readable) {
+            const auto affected = [&](const QVariant &pin) {
+                const QString path = pin.toMap().value("path").toString();
+                return path == before || path.startsWith(beforePrefix);
+            };
+            if (std::any_of(m_pinned.cbegin(), m_pinned.cend(), affected))
+                emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
+        } else {
+            bool moved = false;
+            for (FolioBookmark &entry : bookmarks) {
+                if (entry.localPath.isEmpty())
+                    continue;
+                QString updated;
+                if (entry.localPath == before)
+                    updated = after;
+                else if (entry.localPath.startsWith(beforePrefix))
+                    updated = afterPrefix + entry.localPath.mid(beforePrefix.size());
+                else
+                    continue;
+                entry.uri = QString::fromUtf8(QUrl::fromLocalFile(updated).toEncoded());
+                entry.localPath = updated;
+                moved = true;
+            }
+            if (moved && !writeBookmarks(bookmarks))
+                emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
         }
-        if (moved && !writeBookmarkLines(lines))
-            emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
     }
     refreshPlaces();
     refreshPinned();
     emit changed();
 }
 
-QStringList Places::readBookmarkLines() const {
+QList<FolioBookmark> Places::readBookmarks(bool *ok, bool *fromLegacy) const {
+    if (ok)
+        *ok = true;
+    if (fromLegacy)
+        *fromLegacy = false;
     QFile file(bookmarksPath());
-    if (!file.open(QIODevice::ReadOnly))
+    if (!file.exists()) {
+        QFile legacy(legacyBookmarksPath());
+        if (!legacy.exists())
+            return {};
+        if (!legacy.open(QIODevice::ReadOnly)) {
+            if (ok)
+                *ok = false;
+            return {};
+        }
+        if (fromLegacy)
+            *fromLegacy = true;
+        QList<FolioBookmark> imported;
+        const QStringList lines = QString::fromUtf8(legacy.readAll()).split('\n');
+        for (const QString &line : lines) {
+            const FolioBookmark entry = parseBookmarkLine(line);
+            if (!entry.uri.isEmpty())
+                imported << entry;
+        }
+        return imported;
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (ok)
+            *ok = false;
         return {};
-    QStringList lines = QString::fromUtf8(file.readAll()).split('\n');
-    lines.removeAll(QString());
-    return lines;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
+        if (ok)
+            *ok = false;
+        return {};
+    }
+    QList<FolioBookmark> bookmarks;
+    for (const QJsonValue &value : document.array()) {
+        if (!value.isObject()) {
+            if (ok)
+                *ok = false;
+            return {};
+        }
+        const QJsonObject object = value.toObject();
+        const QJsonValue labelValue = object.value(QStringLiteral("label"));
+        if (!labelValue.isUndefined() && !labelValue.isNull() && !labelValue.isString()) {
+            if (ok)
+                *ok = false;
+            return {};
+        }
+        const FolioBookmark entry = makeBookmark(object.value(QStringLiteral("uri")).toString(), labelValue.toString());
+        if (entry.uri.isEmpty()) {
+            if (ok)
+                *ok = false;
+            return {};
+        }
+        bookmarks << entry;
+    }
+    return bookmarks;
 }
 
-bool Places::writeBookmarkLines(const QStringList &lines) {
+bool Places::writeBookmarks(const QList<FolioBookmark> &bookmarks) {
     QDir().mkpath(QFileInfo(bookmarksPath()).absolutePath());
-    // Written beside the file and renamed over it, so GTK never reads half
-    // a list.
     QSaveFile file(bookmarksPath());
     if (!file.open(QIODevice::WriteOnly))
         return false;
-    file.write((lines.join('\n') + '\n').toUtf8());
+    QJsonArray array;
+    for (const FolioBookmark &bookmark : bookmarks)
+        array << QJsonObject{{QStringLiteral("uri"), bookmark.uri}, {QStringLiteral("label"), bookmark.label}};
+    file.write(QJsonDocument(array).toJson(QJsonDocument::Indented));
     return file.commit();
 }
 
 void Places::refreshPinned() {
-    m_pinned = parseBookmarks(readBookmarkLines(), m_home, m_hidden);
+    bool readable = false, imported = false;
+    QList<FolioBookmark> bookmarks = readBookmarks(&readable, &imported);
+    if (!readable)
+        return;
+    // The first successful write adopts existing legacy GTK bookmarks without
+    // changing the source. Keep all valid URI entries, including remote ones
+    // used by shell plugins.
+    if (imported) {
+        if (QFileInfo::exists(bookmarksPath())) {
+            bookmarks = readBookmarks(&readable);
+            if (!readable)
+                return;
+        } else if (!writeBookmarks(bookmarks)) {
+            if (!m_bookmarkImportFailureReported) {
+                m_bookmarkImportFailureReported = true;
+                const QString path = bookmarksPath();
+                QTimer::singleShot(0, this, [this, path] {
+                    emit failed(tr("Couldn't import pins to %1.").arg(path));
+                });
+            }
+            return;
+        }
+        m_bookmarkImportFailureReported = false;
+    }
+    m_pinned = parseBookmarks(bookmarks, m_home, m_hidden);
 }
 
 bool Places::isPinned(const QString &path) const {
@@ -406,9 +463,12 @@ QString Places::pin(const QString &path) {
         return tr("%1 is already under Home.").arg(displayName(info.fileName()));
     if (isPinned(clean))
         return {};
-    QStringList lines = readBookmarkLines();
-    lines << QString::fromUtf8(QUrl::fromLocalFile(clean).toEncoded());
-    if (!writeBookmarkLines(lines))
+    bool readable = false;
+    QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+    if (!readable)
+        return tr("Couldn't save the pin to %1.").arg(bookmarksPath());
+    bookmarks << FolioBookmark{QString::fromUtf8(QUrl::fromLocalFile(clean).toEncoded()), clean, {}};
+    if (!writeBookmarks(bookmarks))
         return tr("Couldn't save the pin to %1.").arg(bookmarksPath());
     refreshPinned();
     emit changed();
@@ -417,15 +477,19 @@ QString Places::pin(const QString &path) {
 
 void Places::unpin(const QString &path) {
     const QString clean = QDir::cleanPath(path);
-    QStringList lines = readBookmarkLines();
-    const int before = lines.size();
-    lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const QString &line) {
-        const QString localPath = parseBookmarkLine(line).localPath;
-        return !localPath.isEmpty() && localPath == clean;
-    }), lines.end());
-    if (lines.size() == before)
+    bool readable = false;
+    QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+    if (!readable) {
+        emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
         return;
-    if (!writeBookmarkLines(lines)) {
+    }
+    const int before = bookmarks.size();
+    bookmarks.erase(std::remove_if(bookmarks.begin(), bookmarks.end(), [&](const FolioBookmark &entry) {
+        return !entry.localPath.isEmpty() && entry.localPath == clean;
+    }), bookmarks.end());
+    if (bookmarks.size() == before)
+        return;
+    if (!writeBookmarks(bookmarks)) {
         emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
         return;
     }
@@ -433,47 +497,284 @@ void Places::unpin(const QString &path) {
     emit changed();
 }
 
-QVariantList Places::physicalDrives(const QList<Mount> &mounts, const QString &systemDevice) {
+bool Places::movePin(const QString &path, const QString &destination) {
+    const QString fromPath = QDir::cleanPath(path);
+    const QString toPath = QDir::cleanPath(destination);
+    auto isPin = [&](const QString &candidate) {
+        return !candidate.isEmpty() && !listedUnderHome(candidate, m_home, m_hidden)
+               && QFileInfo(candidate).isDir();
+    };
+    if (fromPath == toPath || !isPin(fromPath) || !isPin(toPath))
+        return false;
+
+    bool readable = false;
+    const QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+    if (!readable) {
+        emit failed(tr("Couldn't save the pin order to %1.").arg(bookmarksPath()));
+        return false;
+    }
+    QList<FolioBookmark> moved, kept;
+    qsizetype fromFirst = -1, toFirst = -1, toInKept = -1;
+    for (qsizetype i = 0; i < bookmarks.size(); ++i) {
+        const QString &localPath = bookmarks[i].localPath;
+        if (localPath == fromPath) {
+            if (fromFirst < 0)
+                fromFirst = i;
+            moved << bookmarks[i];
+        } else {
+            if (localPath == toPath && toFirst < 0) {
+                toFirst = i;
+                toInKept = kept.size();
+            }
+            kept << bookmarks[i];
+        }
+    }
+    if (fromFirst < 0 || toFirst < 0)
+        return false;
+
+    // Keep duplicate bookmarks for the moved pin together and place them
+    // right before or after the destination's first entry, leaving untouched
+    // bookmarks where they are.
+    const qsizetype insertAt = fromFirst < toFirst ? toInKept + 1 : toInKept;
+    QList<FolioBookmark> reordered;
+    reordered.reserve(bookmarks.size());
+    for (qsizetype i = 0; i < insertAt; ++i)
+        reordered << kept[i];
+    reordered << moved;
+    for (qsizetype i = insertAt; i < kept.size(); ++i)
+        reordered << kept[i];
+
+    if (!writeBookmarks(reordered)) {
+        emit failed(tr("Couldn't save the pin order to %1.").arg(bookmarksPath()));
+        return false;
+    }
+    refreshPinned();
+    emit changed();
+    return true;
+}
+
+QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
     QVariantList drives;
-    QStringList seen;
+    QStringList seenDevices;
+    auto hasDevice = [&](const QString &device) {
+        return std::any_of(seenDevices.begin(), seenDevices.end(),
+                           [&](const QString &d) { return sameDevice(d, device); });
+    };
     for (const Mount &m : mounts) {
-        // Btrfs subvolumes of the system disk share its device.
-        if (!isPhysicalMount(m.root, m.device, m.type) || m.device == systemDevice || seen.contains(m.device))
+        if (m.root.isEmpty())
             continue;
-        seen << m.device;
+        // Keep each mounted partition as a sidebar row. One UDisks drive
+        // may have several mounted partitions; repeated mount points for
+        // the same partition still collapse to one row.
+        if (!isPhysicalMount(m.root, m.device, m.type) || hasDevice(m.device))
+            continue;
+        seenDevices << m.device;
         const QString name = m.label.isEmpty() ? QFileInfo(m.root).fileName() : m.label;
-        // A drive that can be ejected is one to pull out afterwards; only
-        // eject makes sure it can be (the stick powered down, the disc out).
+        // UDisks powers down a removable drive when possible, or ejects its
+        // media. Otherwise it can still unmount its filesystems.
         const QString release = m.canEject ? "eject" : m.canUnmount ? "unmount" : "";
         drives << QVariantMap{{"name", name.isEmpty() ? m.root : name}, {"path", m.root}, {"icon", "drive"},
-                              {"release", release}, {"free", m.free}};
+                              {"release", release}, {"free", m.free}, {"identity", m.identity},
+                              {"disk", m.disk}, {"filesystem", m.filesystem}, {"volumeKey", m.volumeKey},
+                              {"mounts", m.mounts}};
+    }
+    // Unmounted filesystems follow the mounted ones, deduplicated against
+    // already-mounted partitions so a drive never appears twice during
+    // mount/unmount transitions.
+    QSet<QString> seenVolumes;
+    for (const Mount &m : mounts) {
+        if (!m.root.isEmpty() || m.filesystem.isEmpty() || !isBlockDevice(m.device)
+            || hasDevice(m.device) || seenVolumes.contains(m.filesystem))
+            continue;
+        seenDevices << m.device;
+        seenVolumes.insert(m.filesystem);
+        const QString name = m.label.isEmpty() ? QFileInfo(m.device).fileName() : m.label;
+        drives << QVariantMap{{"name", name}, {"path", QString()}, {"icon", "drive"}, {"release", QString()},
+                              {"free", qint64(-1)}, {"identity", m.identity}, {"disk", m.disk},
+                              {"volume", m.filesystem}, {"volumeKey", m.volumeKey}};
     }
     return drives;
 }
 
-QList<Places::Mount> Places::readMounts() {
+QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QList<Mount> &mounted,
+                                            const QString &systemDevice) {
+    // Later entries in /proc/self/mountinfo cover earlier ones at the same path.
+    QHash<QString, Mount> byRoot;
+    for (const Mount &m : mounted)
+        byRoot.insert(QDir::cleanPath(m.root), m);
+    auto isMountedDevice = [&](const QString &device) {
+        return std::any_of(mounted.begin(), mounted.end(),
+                           [&](const Mount &m) { return sameDevice(m.device, device); });
+    };
+
+    QList<std::pair<QString, QString>> handled;
+    auto markHandled = [&](const QStringList &roots, const QString &device) {
+        for (const QString &r : roots)
+            handled.append({QDir::cleanPath(r), device});
+    };
+    auto isHandled = [&](const QString &root, const QString &device) {
+        return std::any_of(handled.begin(), handled.end(), [&](const auto &entry) {
+            return entry.first == root && (entry.second.isEmpty() || sameDevice(entry.second, device));
+        });
+    };
+
     QList<Mount> mounts;
-    auto volumes = QStorageInfo::mountedVolumes();
-    // Shortest path first, so a drive mounted twice is listed at its top.
-    std::sort(volumes.begin(), volumes.end(),
-              [](const QStorageInfo &a, const QStorageInfo &b) { return a.rootPath().size() < b.rootPath().size(); });
-    for (const QStorageInfo &v : volumes) {
-        const QString root = v.rootPath();
-        const QString device = QString::fromUtf8(v.device());
-        const QString type = QString::fromUtf8(v.fileSystemType());
-        // Skip pseudo, non-block and system mounts before calling isReady()/bytesAvailable()
-        // so we never issue statvfs() on virtual or unresponsive network filesystems.
-        if (!isPhysicalMount(root, device, type))
+    QList<Mount> unmounted;
+    for (const Disk &disk : disks) {
+        // Fall back to whole-disk mount lists when a test constructs a Disk
+        // directly without per-volume metadata.
+        const bool hasVolumes = !disk.volumes.isEmpty();
+        QList<Disk::Volume> volumes = disk.volumes;
+        if (!hasVolumes && !disk.mounts.isEmpty()) {
+            Disk::Volume fallback;
+            fallback.block = disk.filesystems.value(0);
+            fallback.label = disk.label;
+            fallback.mounts = disk.mounts;
+            volumes << fallback;
+        }
+        const bool diskHoldsSystem = Disks::holdsSystem(disk);
+        if (disk.hintIgnore || disk.device.isEmpty() || (!hasVolumes && diskHoldsSystem)) {
+            for (const Disk::Volume &volume : volumes)
+                markHandled(volume.mounts, volume.device);
+            markHandled(disk.mounts, {});
             continue;
-        if (!v.isValid() || !v.isReady())
+        }
+        // A disk that holds the system (e.g. a dual-boot NVMe) may still list
+        // its non-system partitions, but can never be ejected as a whole.
+        const bool ejectable = !diskHoldsSystem && (disk.canPowerOff || disk.ejectable);
+
+        int unlabeledCount = 0;
+        for (const Disk::Volume &volume : volumes) {
+            if (!volume.hintIgnore && !isSystemVolume(volume, systemDevice) && volume.label.isEmpty())
+                ++unlabeledCount;
+        }
+
+        for (const Disk::Volume &volume : volumes) {
+            if (volume.hintIgnore || isSystemVolume(volume, systemDevice)) {
+                markHandled(volume.mounts, volume.device);
+                continue;
+            }
+            if (volume.mounts.isEmpty()) {
+                if (volume.block.isEmpty() || !isBlockDevice(volume.device) || isMountedDevice(volume.device))
+                    continue;
+                QString label = volume.label;
+                if (label.isEmpty() && unlabeledCount == 1) {
+                    const QString hardware = Disks::name(disk);
+                    if (!disk.model.isEmpty()
+                        || (!disk.vendor.isEmpty() && hardware != QFileInfo(disk.device).fileName()
+                            && hardware != disk.label))
+                        label = hardware;
+                }
+                Mount entry{QString(), volume.device, volume.type, label};
+                entry.identity = disk.identity;
+                entry.disk = Disks::activityKey(disk);
+                entry.filesystem = volume.block;
+                entry.volumeKey = volumeKeyFor(volume);
+                unmounted << entry;
+                continue;
+            }
+            QStringList candidates = volume.mounts;
+            // Shortest path first, so a partition mounted twice is listed at its top.
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const QString &a, const QString &b) { return a.size() < b.size(); });
+            for (const QString &rawRoot : candidates) {
+                const QString root = QDir::cleanPath(rawRoot);
+                const auto it = byRoot.constFind(root);
+                if (it == byRoot.cend())
+                    continue;
+                Mount mount = it.value();
+                mount.root = root;
+                if (mount.device.isEmpty())
+                    mount.device = volume.device.isEmpty() ? disk.device : volume.device;
+                // Do not attach this disk's release action when another block
+                // device is mounted on top of the same path.
+                if (!volume.device.isEmpty() && !sameDevice(volume.device, mount.device))
+                    continue;
+                if (!isPhysicalMount(root, mount.device, mount.type))
+                    continue;
+                // Prefer this partition's own filesystem label. When unlabeled,
+                // keep human-named mount points (like /mnt/archive) as their
+                // folder name, and replace udisks's UUID automount folder with
+                // the drive's model name.
+                QString label = !volume.label.isEmpty() ? volume.label : mount.label;
+                if (label.isEmpty() && !volume.uuid.isEmpty()
+                    && QFileInfo(root).fileName().compare(volume.uuid, Qt::CaseInsensitive) == 0)
+                    label = Disks::name(disk);
+                mount.label = label;
+                mount.canEject = ejectable;
+                mount.canUnmount = !volume.block.isEmpty() || (!diskHoldsSystem && !disk.filesystems.isEmpty());
+                mount.identity = disk.identity;
+                mount.disk = Disks::activityKey(disk);
+                mount.filesystem = volume.block;
+                mount.volumeKey = volumeKeyFor(volume);
+                mount.mounts = ejectable ? disk.mounts : volume.mounts;
+                mounts << mount;
+                markHandled(volume.mounts, mount.device);
+                break;
+            }
+        }
+    }
+
+    // Keep eligible local block mounts without a UDisks drive association
+    // (e.g. LVM logical volumes or mdraid data arrays) as navigation-only rows.
+    QList<Mount> extra = mounted;
+    std::sort(extra.begin(), extra.end(),
+              [](const Mount &a, const Mount &b) { return a.root.size() < b.root.size(); });
+    for (Mount mount : extra) {
+        const QString root = QDir::cleanPath(mount.root);
+        mount.root = root;
+        const auto top = byRoot.constFind(root);
+        if (top == byRoot.cend() || !sameDevice(top->device, mount.device))
             continue;
-        Mount mount{root, device, type, v.name()};
-        // A read-only medium (an installer image, a DVD) has nothing free to
-        // speak of; it says nothing rather than "0 B free".
-        mount.free = v.isReadOnly() ? -1 : v.bytesAvailable();
+        if (!isPhysicalMount(root, mount.device, mount.type)
+            || (!systemDevice.isEmpty() && sameDevice(mount.device, systemDevice))
+            || isHandled(root, mount.device))
+            continue;
+        mount.canEject = false;
+        mount.canUnmount = false;
+        mount.identity.clear();
+        mount.disk.clear();
+        mount.filesystem.clear();
+        mount.volumeKey.clear();
+        mount.mounts.clear();
         mounts << mount;
     }
+    mounts.append(unmounted);
     return mounts;
+}
+
+QList<Places::Mount> Places::readMounts() {
+    const QList<Disk> disks = Disks::instance()->list();
+    const QString systemDevice = QString::fromUtf8(QStorageInfo::root().device());
+
+    // Resolve stacked mounts from the full mount table first, so a covering
+    // non-physical mount (tmpfs, network share) hides the block device beneath
+    // it without calling statvfs() on the covering mount.
+    const auto volumes = QStorageInfo::mountedVolumes();
+    QHash<QString, qsizetype> topmost;
+    for (qsizetype i = 0; i < volumes.size(); ++i)
+        topmost.insert(QDir::cleanPath(volumes.at(i).rootPath()), i);
+
+    QList<Mount> mounted;
+    for (qsizetype i = 0; i < volumes.size(); ++i) {
+        const QStorageInfo &v = volumes.at(i);
+        const QString root = QDir::cleanPath(v.rootPath());
+        if (topmost.value(root) != i)
+            continue;
+        const QString device = QString::fromUtf8(v.device());
+        const QString type = QString::fromUtf8(v.fileSystemType());
+        // Skip pseudo, non-block and system mounts before calling
+        // isReady()/bytesAvailable(), so a network filesystem cannot
+        // hold up the sidebar.
+        if (!isPhysicalMount(root, device, type) || !v.isValid() || !v.isReady())
+            continue;
+        Mount mount{root, device, type, v.name()};
+        // A read-only medium (an installer image, a DVD) has nothing
+        // free to speak of; it says nothing rather than "0 B free".
+        mount.free = v.isReadOnly() ? -1 : v.bytesAvailable();
+        mounted << mount;
+    }
+    return mountsForDisks(disks, mounted, systemDevice);
 }
 
 void Places::refreshDevices() {
@@ -492,34 +793,7 @@ void Places::refreshDevices() {
 
 void Places::mountsRead() {
     QList<Mount> mounts = m_mounts.result();
-    // What GIO can do with each drive is asked here, on the UI thread, where
-    // GIO's volume monitor lives; fetch the mount list once for all drives.
-    if (!mounts.isEmpty()) {
-        struct GMountInfo {
-            bool canEject = false;
-            bool canUnmount = false;
-            QString name;
-        };
-        QHash<QString, GMountInfo> byRoot;
-        forEachGMount([&](const QString &rootPath, GMount *gmount) {
-            char *name = g_mount_get_name(gmount);
-            byRoot.insert(rootPath, {bool(g_mount_can_eject(gmount)), bool(g_mount_can_unmount(gmount)),
-                                     QString::fromUtf8(name)});
-            g_free(name);
-            return true;
-        });
-        for (Mount &mount : mounts) {
-            if (const auto it = byRoot.constFind(mount.root); it != byRoot.cend()) {
-                mount.canEject = it->canEject;
-                mount.canUnmount = it->canUnmount;
-                // Unlabeled, it goes by GIO's name ("2.0 TB Volume") rather
-                // than the UUID udisks mounts it under.
-                if (mount.label.isEmpty())
-                    mount.label = it->name;
-            }
-        }
-    }
-    const QVariantList devices = physicalDrives(mounts, m_systemDevice);
+    const QVariantList devices = physicalDrives(mounts);
     if (devices != m_devices) {
         m_devices = devices;
         emit changed();
@@ -536,24 +810,278 @@ void Places::leave(const QString &root) {
         QDir::setCurrent(m_home);
 }
 
-void Places::eject(const QString &path) {
+void Places::eject(const QString &path, const QString &expectedIdentity) {
     QVariantMap drive;
-    for (const QVariant &d : m_devices)
-        if (d.toMap().value("path").toString() == path)
+    for (const QVariant &d : m_devices) {
+        if (d.toMap().value("path").toString() == path) {
             drive = d.toMap();
+            break;
+        }
+    }
     const QString release = drive.value("release").toString();
-    GMount *mount = release.isEmpty() ? nullptr : mountAt(path);
-    if (!mount)
+    const QString identity = drive.value("identity").toString();
+    if (release.isEmpty() || identity.isEmpty() || identity != expectedIdentity
+        || m_releasingRoots.contains(path) || m_releasingIdentities.contains(identity))
         return;
-    leave(path);
-    // Without a mount operation, a drive in use is reported as busy rather
-    // than put to a question nobody here would answer, which GIO takes as a
-    // cancel. Qt runs on GLib's main loop, so the answer comes back on the
-    // UI thread.
-    auto *context = new Release{this, drive.value("name").toString(), release == "eject"};
-    if (context->eject)
-        g_mount_eject_with_operation(mount, G_MOUNT_UNMOUNT_NONE, nullptr, nullptr, released, context);
+    const bool ejecting = release == "eject";
+    const QString name = drive.value("name").toString();
+    const QString selectedFilesystem = drive.value("filesystem").toString();
+    const bool mountingDisk = std::any_of(m_mounting.cbegin(), m_mounting.cend(),
+                                          [&](const MountingEntry &e) { return e.identity == identity; });
+    if (ejecting ? mountingDisk : m_mounting.contains(selectedFilesystem))
+        return;
+    const QStringList roots = drive.value("mounts").toStringList().isEmpty() ? QStringList{path}
+                                                                             : drive.value("mounts").toStringList();
+    if (ejecting && std::any_of(roots.begin(), roots.end(), [&](const QString &r) { return m_releasingRoots.contains(r); }))
+        return;
+    for (const QString &root : roots)
+        leave(root);
+    if (ejecting)
+        m_releasingIdentities.insert(identity);
     else
-        g_mount_unmount_with_operation(mount, G_MOUNT_UNMOUNT_NONE, nullptr, nullptr, released, context);
-    g_object_unref(mount);
+        m_releasingRoots.insert(path);
+
+    const auto disks = Disks::instance();
+    auto *watcher = new QFutureWatcher<QString>(this);
+    // Keep the app alive until the release finishes, dropped on the UI thread.
+    auto running = std::make_shared<QEventLoopLocker>();
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path, identity, name, ejecting, running] {
+        Q_UNUSED(running);
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        if (ejecting)
+            m_releasingIdentities.remove(identity);
+        else
+            m_releasingRoots.remove(path);
+        refresh();
+        if (!error.isEmpty())
+            emit failed(ejecting ? tr("Couldn't eject %1: %2").arg(name, error)
+                                 : tr("Couldn't unmount %1: %2").arg(name, error));
+    });
+    watcher->setFuture(QtConcurrent::run([disks, path, identity, selectedFilesystem, ejecting] {
+        auto currentDisk = [&](bool forbidSystem) -> std::optional<Disk> {
+            const std::optional<Disk> fresh = disks->diskWithId(identity);
+            if (!fresh || (forbidSystem && Disks::holdsSystem(*fresh)))
+                return std::nullopt;
+            return fresh;
+        };
+        const std::optional<Disk> disk = currentDisk(ejecting);
+        if (!disk)
+            return Places::tr("The drive was changed or removed.");
+        if (ejecting) {
+            // Unmount nested children before their parent mount points, and
+            // re-verify identity and system-disk status before each step.
+            QStringList filesystems = disk->filesystems;
+            if (!disk->volumes.isEmpty()) {
+                QHash<QString, qsizetype> depth;
+                for (const Disk::Volume &v : disk->volumes) {
+                    qsizetype longest = 0;
+                    for (const QString &m : v.mounts)
+                        longest = std::max(longest, QDir::cleanPath(m).size());
+                    depth.insert(v.block, longest);
+                }
+                std::stable_sort(filesystems.begin(), filesystems.end(),
+                                 [&](const QString &a, const QString &b) { return depth.value(a) > depth.value(b); });
+            }
+            for (qsizetype i = 0; i < filesystems.size(); ++i) {
+                const QString &filesystem = filesystems.at(i);
+                if (i > 0) {
+                    const std::optional<Disk> fresh = currentDisk(true);
+                    if (!fresh)
+                        return Places::tr("The drive was changed or removed.");
+                    if (!fresh->filesystems.contains(filesystem))
+                        continue;
+                }
+                if (const QString error = disks->unmount(filesystem); !error.isEmpty())
+                    return error;
+            }
+            for (const QString &encrypted : disk->unlocked) {
+                const std::optional<Disk> fresh = currentDisk(true);
+                if (!fresh)
+                    return Places::tr("The drive was changed or removed.");
+                if (!fresh->unlocked.contains(encrypted))
+                    continue;
+                if (const QString error = disks->lock(encrypted); !error.isEmpty())
+                    return error;
+            }
+            const std::optional<Disk> ready = currentDisk(true);
+            if (!ready)
+                return Places::tr("The drive was changed or removed.");
+            return disks->eject(*ready);
+        }
+        // Unmount only the filesystem selected by this row (never sibling
+        // partitions on the same non-ejectable disk, and never a system mount).
+        const QString clean = QDir::cleanPath(path);
+        for (const Disk::Volume &volume : disk->volumes) {
+            if (!selectedFilesystem.isEmpty() && volume.block != selectedFilesystem)
+                continue;
+            const bool matches = std::any_of(volume.mounts.begin(), volume.mounts.end(),
+                                             [&](const QString &m) { return QDir::cleanPath(m) == clean; });
+            if (matches && !volume.block.isEmpty()) {
+                if (isSystemVolume(volume, {}))
+                    return Places::tr("The drive was changed or removed.");
+                return disks->unmount(volume.block);
+            }
+        }
+        if (disk->volumes.isEmpty()) {
+            if (Disks::holdsSystem(*disk))
+                return Places::tr("The drive was changed or removed.");
+            if (!selectedFilesystem.isEmpty() && disk->filesystems.contains(selectedFilesystem))
+                return disks->unmount(selectedFilesystem);
+            for (qsizetype i = 0; i < disk->mounts.size() && i < disk->filesystems.size(); ++i)
+                if (QDir::cleanPath(disk->mounts.at(i)) == clean)
+                    return disks->unmount(disk->filesystems.at(i));
+            if (disk->filesystems.size() == 1)
+                return disks->unmount(disk->filesystems.first());
+        }
+        return QString();
+    }));
+}
+
+QVariantMap Places::mounting() const {
+    QVariantMap map;
+    for (auto it = m_mounting.cbegin(); it != m_mounting.cend(); ++it)
+        map.insert(it.key(), QVariantMap{{"identity", it.value().identity}, {"volumeKey", it.value().volumeKey}});
+    return map;
+}
+
+void Places::mount(const QString &volume, const QString &expectedIdentity, const QString &expectedVolumeKey) {
+    if (volume.isEmpty())
+        return;
+    if (m_mounting.contains(volume)) {
+        // Join an in-flight mount only for the same disk and filesystem; a
+        // stale menu for a replaced disk or reused dm-N resolves empty.
+        const MountingEntry active = m_mounting.value(volume);
+        const bool sameIdentity = expectedIdentity.isEmpty() || active.identity == expectedIdentity;
+        const bool sameVolume = expectedVolumeKey.isEmpty() || active.volumeKey == expectedVolumeKey;
+        if (!sameIdentity || !sameVolume)
+            emit mounted(volume, {}, expectedIdentity, expectedVolumeKey);
+        return;
+    }
+
+    QVariantMap drive;
+    QString alreadyAt;
+    QString alreadyIdentity;
+    QString alreadyVolumeKey;
+    bool replaced = false;
+    for (const QVariant &d : m_devices) {
+        const QVariantMap row = d.toMap();
+        if (row.value("volume").toString() == volume) {
+            drive = row;
+            break;
+        }
+        if (row.value("filesystem").toString() == volume && !row.value("path").toString().isEmpty()) {
+            const QString rowIdentity = row.value("identity").toString();
+            const QString rowVolumeKey = row.value("volumeKey").toString();
+            const bool sameIdentity = expectedIdentity.isEmpty() || rowIdentity == expectedIdentity;
+            const bool sameVolume = expectedVolumeKey.isEmpty() || rowVolumeKey == expectedVolumeKey;
+            if (sameIdentity && sameVolume) {
+                alreadyAt = row.value("path").toString();
+                alreadyIdentity = rowIdentity;
+                alreadyVolumeKey = rowVolumeKey;
+            } else {
+                replaced = true;
+            }
+        }
+    }
+    if (drive.isEmpty()) {
+        if (!alreadyAt.isEmpty()) {
+            emit mounted(volume, alreadyAt, expectedIdentity.isEmpty() ? alreadyIdentity : expectedIdentity,
+                         expectedVolumeKey.isEmpty() ? alreadyVolumeKey : expectedVolumeKey);
+            return;
+        }
+        if (replaced) {
+            emit mounted(volume, {}, expectedIdentity, expectedVolumeKey);
+            return;
+        }
+        emit failed(tr("%1 is no longer there.").arg(QFileInfo(volume).fileName()));
+        emit mounted(volume, {}, expectedIdentity, expectedVolumeKey);
+        refresh();
+        return;
+    }
+
+    const QString identity = drive.value("identity").toString();
+    const QString volumeKey = drive.value("volumeKey").toString();
+    const QString activityKey = drive.value("disk").toString().isEmpty() ? identity : drive.value("disk").toString();
+    const QString name = drive.value("name").toString().isEmpty()
+                             ? QFileInfo(volume).fileName()
+                             : drive.value("name").toString();
+    if (identity.isEmpty()
+        || (!expectedIdentity.isEmpty() && identity != expectedIdentity)
+        || (!expectedVolumeKey.isEmpty() && volumeKey != expectedVolumeKey)
+        || m_releasingIdentities.contains(identity)) {
+        emit mounted(volume, {}, expectedIdentity.isEmpty() ? identity : expectedIdentity,
+                     expectedVolumeKey.isEmpty() ? volumeKey : expectedVolumeKey);
+        return;
+    }
+
+    // Serialize against exclusive disk writes (format / burn) on the same
+    // physical disk using a whole-disk key that survives formatting.
+    auto hold = std::make_shared<Disks::Hold>(Disks::acquire(activityKey, Disks::Activity::Mount));
+    if (!*hold) {
+        emit failed(tr("Couldn't mount %1: %2").arg(name, Disks::tr("Something is still using it.")));
+        emit mounted(volume, {}, identity, volumeKey);
+        return;
+    }
+
+    m_mounting.insert(volume, {identity, volumeKey});
+    emit mountingChanged();
+
+    struct MountResult {
+        QString root;
+        QString error;
+    };
+
+    const auto disks = Disks::instance();
+    auto *watcher = new QFutureWatcher<MountResult>(this);
+    // Keep the app alive until the mount finishes, dropped on the UI thread.
+    auto running = std::make_shared<QEventLoopLocker>();
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, volume, identity, volumeKey, name, running, hold] {
+        Q_UNUSED(running);
+        Q_UNUSED(hold);
+        const MountResult result = watcher->result();
+        watcher->deleteLater();
+        m_mounting.remove(volume);
+        emit mountingChanged();
+        refresh();
+        if (!result.error.isEmpty()) {
+            emit failed(tr("Couldn't mount %1: %2").arg(name, result.error));
+            emit mounted(volume, {}, identity, volumeKey);
+        } else {
+            emit mounted(volume, result.root, identity, volumeKey);
+        }
+    });
+
+    watcher->setFuture(QtConcurrent::run([disks, volume, identity, volumeKey]() -> MountResult {
+        auto findVolume = [&](const Disk &disk) -> std::optional<Disk::Volume> {
+            for (const Disk::Volume &v : disk.volumes)
+                if (v.block == volume && (volumeKey.isEmpty() || volumeKeyFor(v) == volumeKey))
+                    return v;
+            return std::nullopt;
+        };
+
+        const std::optional<Disk> disk = disks->diskWithId(identity);
+        if (!disk || disk->hintIgnore)
+            return {{}, Places::tr("The drive was changed or removed.")};
+        const std::optional<Disk::Volume> vol = findVolume(*disk);
+        if (!vol || vol->hintIgnore)
+            return {{}, Places::tr("The drive was changed or removed.")};
+        // Already mounted since the last sidebar refresh: open it directly.
+        if (!vol->mounts.isEmpty())
+            return {shortestMount(vol->mounts), {}};
+
+        QString mountPoint;
+        if (const QString error = disks->mount(volume, &mountPoint); !error.isEmpty())
+            return {{}, error};
+        mountPoint = mountPoint.isEmpty() ? QString() : QDir::cleanPath(mountPoint);
+        // If udisks answered AlreadyMounted without a path (or a fake didn't
+        // populate mountPoint directly), read back where the volume landed.
+        if (mountPoint.isEmpty()) {
+            if (const std::optional<Disk> after = disks->diskWithId(identity)) {
+                if (const std::optional<Disk::Volume> mountedVol = findVolume(*after))
+                    mountPoint = shortestMount(mountedVol->mounts);
+            }
+        }
+        return {mountPoint, {}};
+    }));
 }

@@ -54,7 +54,7 @@ ApplicationWindow {
         function onOpened() { Qt.quit() }
     }
 
-    Shortcut { sequences: ["Space", "Escape", "Q"]; context: Qt.ApplicationShortcut; onActivated: win.helpVisible ? win.helpVisible = false : Qt.quit() }
+    Shortcut { sequences: ["Space", "Escape"]; context: Qt.ApplicationShortcut; onActivated: win.helpVisible ? win.helpVisible = false : Qt.quit() }
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
     // The folder's files run right to left when mirrored, so Left is next.
     Shortcut { sequence: "Left"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.rtl ? previewer.next() : previewer.previous() }
@@ -86,6 +86,7 @@ ApplicationWindow {
     Shortcut { sequence: "K"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("toggle") }
     Shortcut { sequence: "Shift+Left"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("seek", -5) }
     Shortcut { sequence: "Shift+Right"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("seek", 5) }
+    Shortcut { sequences: [StandardKey.Copy]; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("copy") }
 
     Item {
         anchors.fill: parent
@@ -109,6 +110,7 @@ ApplicationWindow {
 
                     ColumnLayout {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         spacing: 2
                         // Aligned explicitly, so that they're mirrored: left
                         // as they are, a Latin name would stay on the left.
@@ -135,7 +137,10 @@ ApplicationWindow {
                     }
 
                     FolioText {
+                        // Hide the counter in very narrow windows at large text
+                        // scales so the title and action buttons never collide.
                         visible: previewer.count > 1
+                            && implicitWidth + 4 * openButton.implicitWidth + 5 * headerRow.spacing + 100 <= headerRow.width
                         text: {
                             translator.language
                             return qsTr("%1 of %2").arg(Format.integer(previewer.index + 1))
@@ -158,7 +163,7 @@ ApplicationWindow {
                         enabled: previewer.index + 1 < previewer.count
                         onClicked: previewer.next()
                     }
-                    IconButton { objectName: "openButton"; glyph: "open"; text: qsTr("Open (⏎)"); enabled: !win.invalidLink; onClicked: previewer.open() }
+                    IconButton { id: openButton; objectName: "openButton"; glyph: "open"; text: qsTr("Open (⏎)"); enabled: !win.invalidLink; onClicked: previewer.open() }
                     IconButton { glyph: "close"; text: qsTr("Close"); onClicked: Qt.quit() }
                 }
                 Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.alpha(theme.foreground, 0.12) }
@@ -381,6 +386,7 @@ ApplicationWindow {
 
             function scroll(direction) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + direction * 60)) }
             function page(direction) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + direction * (height - 60))) }
+            function copy() { if (body.selectionStart !== body.selectionEnd) body.copy() }
 
             Connections {
                 target: previewer
@@ -389,6 +395,7 @@ ApplicationWindow {
 
             TextEdit {
                 id: body
+                objectName: "previewText"
                 width: Math.min(flick.width - 96, win.viewer === "markdown" ? 820 : 1200)
                 x: (flick.width - width) / 2
                 y: 36
@@ -477,7 +484,7 @@ ApplicationWindow {
                 Glyph {
                     Layout.alignment: Qt.AlignHCenter
                     name: Format.itemGlyph(win.item)
-                    size: 120
+                    size: Math.min(120, Math.max(48, Math.floor(otherRoot.height * 0.25)))
                     scaled: false
                     stroke: 1.1
                     color: theme.secondaryForeground
@@ -511,6 +518,9 @@ ApplicationWindow {
                 }
                 FolioText {
                     Layout.alignment: Qt.AlignHCenter
+                    Layout.maximumWidth: Math.max(0, otherRoot.width - 48)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
                     visible: !win.invalidLink
                     text: thumb.status === Image.Loading ? qsTr("Making a preview…") : qsTr("No preview for this type. Press ⏎ to open it.")
                     color: theme.secondaryForeground

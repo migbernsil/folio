@@ -1,6 +1,16 @@
 #include "test_helpers.h"
 
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusMetaType>
+#include <QDBusObjectPath>
+#include <QDBusPendingCallWatcher>
+#include <QDBusServer>
 #include <QDBusVariant>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
 
 #include <sys/stat.h>
@@ -13,6 +23,79 @@
 #undef signals
 #include <gio/gio.h>
 #define signals Q_SIGNALS
+
+struct UDisksConfigItem {
+    QString kind;
+    QVariantMap details;
+};
+using UDisksConfiguration = QList<UDisksConfigItem>;
+using UDisksInterfaces = QMap<QString, QVariantMap>;
+using UDisksManagedObjects = QMap<QDBusObjectPath, UDisksInterfaces>;
+
+Q_DECLARE_METATYPE(UDisksConfigItem)
+Q_DECLARE_METATYPE(UDisksConfiguration)
+Q_DECLARE_METATYPE(UDisksInterfaces)
+Q_DECLARE_METATYPE(UDisksManagedObjects)
+
+static QDBusArgument &operator<<(QDBusArgument &arg, const UDisksConfigItem &item)
+{
+    arg.beginStructure();
+    arg << item.kind << item.details;
+    arg.endStructure();
+    return arg;
+}
+
+static const QDBusArgument &operator>>(const QDBusArgument &arg, UDisksConfigItem &item)
+{
+    arg.beginStructure();
+    arg >> item.kind >> item.details;
+    arg.endStructure();
+    return arg;
+}
+
+class FakeObjectManager : public QObject {
+    Q_OBJECT
+
+public:
+    UDisksManagedObjects wire;
+
+public slots:
+    UDisksManagedObjects GetManagedObjects() const { return wire; }
+};
+
+static Disks::Objects decodeManagedObjectsOverDBus(const UDisksManagedObjects &wireObjects)
+{
+    qDBusRegisterMetaType<QByteArrayList>();
+    qDBusRegisterMetaType<UDisksConfigItem>();
+    qDBusRegisterMetaType<UDisksConfiguration>();
+    qDBusRegisterMetaType<UDisksInterfaces>();
+    qDBusRegisterMetaType<UDisksManagedObjects>();
+
+    QDBusServer server;
+    FakeObjectManager manager;
+    manager.wire = wireObjects;
+    QString peer;
+    QObject::connect(&server, &QDBusServer::newConnection, &manager, [&](const QDBusConnection &connection) {
+        QDBusConnection(connection).registerObject("/org/freedesktop/UDisks2", &manager,
+                                                   QDBusConnection::ExportAllSlots);
+        peer = connection.name();
+    });
+    QDBusConnection client = QDBusConnection::connectToPeer(server.address(), "udisks-decode-test-client");
+    if (!QTest::qWaitFor([&] { return !peer.isEmpty(); }))
+        return {};
+    const QDBusMessage call = QDBusMessage::createMethodCall({}, "/org/freedesktop/UDisks2", {}, "GetManagedObjects");
+    QDBusPendingCallWatcher watcher(client.asyncCall(call));
+    const bool finished = QTest::qWaitFor([&] { return watcher.isFinished(); });
+    Disks::Objects decoded;
+    if (finished) {
+        const QDBusMessage reply = watcher.reply();
+        if (reply.type() != QDBusMessage::ErrorMessage && !reply.arguments().isEmpty())
+            decoded = Disks::decodeObjects(reply.arguments().constFirst().value<QDBusArgument>());
+    }
+    QDBusConnection::disconnectFromPeer("udisks-decode-test-client");
+    QDBusConnection::disconnectFromPeer(peer);
+    return decoded;
+}
 
 class PlacesDisksTests : public FolioTestBase {
     Q_OBJECT
@@ -156,6 +239,89 @@ private slots:
         QCOMPARE(names(places), QStringList({"Go", "Omarchy", "Work", "work"}));
     }
 
+    void importingPinsReportsWhenFolioCannotSaveThem()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir().mkpath(home.filePath(".config/gtk-3.0")));
+        QFile legacy(home.filePath(".config/gtk-3.0/bookmarks"));
+        QVERIFY(legacy.open(QIODevice::WriteOnly));
+        legacy.write(QUrl::fromLocalFile(home.filePath("Projects")).toEncoded() + " Projects\n");
+        legacy.close();
+        QVERIFY(QDir().mkpath(home.filePath("Projects")));
+        QFile obstruction(home.filePath(".config/folio"));
+        QVERIFY(obstruction.open(QIODevice::WriteOnly));
+        obstruction.write("not a directory");
+        obstruction.close();
+
+        Places places(home.path());
+        QSignalSpy failed(&places, &Places::failed);
+        places.refresh();
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.first().first().toString().contains("Couldn't import pins"));
+        QVERIFY(places.pinned().isEmpty());
+        QVERIFY(QFileInfo::exists(legacy.fileName()));
+    }
+
+    void freshHomeWithoutGtkBookmarksDoesNotWriteOrFailOnStartup()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir().mkpath(home.filePath(".config")));
+        write(home.filePath(".config/folio"), "not a directory");
+
+        Places places(home.path());
+        QSignalSpy failed(&places, &Places::failed);
+        places.refresh();
+        QCoreApplication::processEvents();
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(places.pinned().isEmpty());
+        QVERIFY(!QFileInfo::exists(home.filePath(".config/folio/bookmarks.json")));
+    }
+
+    void existingFolioBookmarksAreNotOverwrittenByGtkBookmarks()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        for (const char *dir : {"Work/folio", "Work/gtk-only", "Work/my #1 100% café"})
+            QVERIFY(QDir(home.path()).mkpath(dir));
+
+        const QString legacyPath = home.filePath(".config/gtk-3.0/bookmarks");
+        const QString jsonPath = home.filePath(".config/folio/bookmarks.json");
+        QVERIFY(QDir().mkpath(QFileInfo(legacyPath).absolutePath()));
+        QVERIFY(QDir().mkpath(QFileInfo(jsonPath).absolutePath()));
+
+        // Existing Folio bookmarks (even with omitted "label" or empty array)
+        // win over GTK bookmarks, and later GTK edits are ignored.
+        write(legacyPath, QUrl::fromLocalFile(home.filePath("Work/gtk-only")).toEncoded() + " GTK Only\n");
+        const QString special = home.filePath("Work/my #1 100% café");
+        const QJsonArray initial{
+            QJsonObject{{"uri", QString::fromLatin1(QUrl::fromLocalFile(special).toEncoded())}},
+        };
+        write(jsonPath, QJsonDocument(initial).toJson());
+
+        Places places(home.path());
+        QCOMPARE(places.pinned().size(), 1);
+        QCOMPARE(places.pinned().at(0).toMap().value("path").toString(), special);
+        QCOMPARE(places.pinned().at(0).toMap().value("name").toString(), QString("my #1 100% café"));
+        QVERIFY(!places.isPinned(home.filePath("Work/gtk-only")));
+
+        // Corrupt Folio bookmarks are never silently overwritten on pin/unpin/rename.
+        const QByteArray corrupt = "{not valid json";
+        write(jsonPath, corrupt);
+        QSignalSpy failed(&places, &Places::failed);
+        QVERIFY(!places.pin(home.filePath("Work/folio")).isEmpty());
+        places.unpin(special);
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(QDir(home.path()).rename("Work", "Projects"));
+        places.renamed(home.filePath("Work"), home.filePath("Projects"));
+        QCOMPARE(failed.count(), 2);
+
+        QFile file(jsonPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), corrupt);
+    }
+
     void placesTellOnlyWhatChanged()
     {
         // The poll finds the same folders most times: the sidebar isn't
@@ -174,7 +340,7 @@ private slots:
         QCOMPARE(changed.count(), 1);
     }
 
-    void placesPinFoldersAsGtkBookmarks()
+    void placesPinFoldersAsFolioBookmarks()
     {
         QTemporaryDir home;
         for (const char *dir : {"Work/folio", "Downloads", "Work/hype"})
@@ -203,14 +369,102 @@ private slots:
         QVERIFY(!places.isPinned(home.filePath(".config")));
 
         places.unpin(home.filePath("Work/hype"));
-        QFile file(bookmarks);
+        QFile file(home.filePath(".config/folio/bookmarks.json"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QByteArray saved = file.readAll();
-        QVERIFY(saved.contains("sftp://studio/srv Studio"));
+        QVERIFY(saved.contains("sftp://studio/srv"));
         QVERIFY(saved.contains("Downloads"));
         QVERIFY(saved.contains("Work/folio"));
         QVERIFY(!saved.contains("Work/hype"));
+        QFile legacyFile(bookmarks);
+        QVERIFY(legacyFile.open(QIODevice::ReadOnly));
+        QVERIFY(legacyFile.readAll().contains("Work/hype"));
         QCOMPARE(places.pinned().size(), 1);
+    }
+
+    void placesReorderPinsInFolioBookmarks()
+    {
+        QTemporaryDir home;
+        for (const char *dir : {"Work/folio notes", "Work/hype", "Work/files", "Downloads"})
+            QVERIFY(QDir(home.path()).mkpath(dir));
+        const QString first = home.filePath("Work/folio notes");
+        const QString second = home.filePath("Work/hype");
+        const QString third = home.filePath("Work/files");
+        const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
+        QVERIFY(QDir().mkpath(QFileInfo(bookmarks).absolutePath()));
+        const QByteArray firstLine = QUrl::fromLocalFile(first).toEncoded() + " Folio Notes  \n";
+        const QByteArray duplicate = QUrl::fromLocalFile(first + "/").toEncoded() + " Duplicate label\n";
+        const QByteArray secondLine = QUrl::fromLocalFile(second).toEncoded() + " Slides\n";
+        const QByteArray remote = "sftp://studio/srv Studio\n";
+        const QByteArray downloadsLine = QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded() + " Downloads\n";
+        write(bookmarks, firstLine + duplicate + downloadsLine + secondLine + remote);
+        Places places(home.path());
+        QCOMPARE(places.pinned().size(), 2);
+
+        // Other Folio writes can add entries between sidebar refreshes.
+        // Moving a pin keeps untouched bookmarks in place and duplicates together.
+        const QString jsonPath = home.filePath(".config/folio/bookmarks.json");
+        const auto jsonBookmark = [](const QString &uri, const QString &label) {
+            return QJsonObject{{"uri", uri}, {"label", label}};
+        };
+        QJsonArray initial;
+        initial << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(first).toEncoded()), "Folio Notes")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(first + "/").toEncoded()), "Duplicate label")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded()), "Downloads")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(second).toEncoded()), "Slides")
+                << jsonBookmark("sftp://studio/srv", "Studio")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(third).toEncoded()), "")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(home.filePath("Work/missing")).toEncoded()), "");
+        write(jsonPath, QJsonDocument(initial).toJson());
+        QVERIFY(places.movePin(first, third));
+        QFile file(jsonPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QJsonParseError parseError;
+        QJsonDocument reordered = QJsonDocument::fromJson(file.readAll(), &parseError);
+        QCOMPARE(parseError.error, QJsonParseError::NoError);
+        QVERIFY(reordered.isArray());
+        const QJsonArray entries = reordered.array();
+        QCOMPARE(entries.size(), 7);
+        QCOMPARE(entries.at(0).toObject().value("label").toString(), QString("Downloads"));
+        QCOMPARE(entries.at(1).toObject().value("label").toString(), QString("Slides"));
+        QCOMPARE(entries.at(2).toObject().value("uri").toString(), QString("sftp://studio/srv"));
+        QCOMPARE(entries.at(3).toObject().value("uri").toString(), QString::fromLatin1(QUrl::fromLocalFile(third).toEncoded()));
+        QCOMPARE(entries.at(4).toObject().value("label").toString(), QString("Folio Notes"));
+        QCOMPARE(entries.at(5).toObject().value("label").toString(), QString("Duplicate label"));
+        file.close();
+
+        const Places reloaded(home.path());
+        QStringList paths, names;
+        for (const QVariant &pin : reloaded.pinned()) {
+            paths << pin.toMap().value("path").toString();
+            names << pin.toMap().value("name").toString();
+        }
+        QCOMPARE(paths, QStringList({second, third, first}));
+        QCOMPARE(names, QStringList({"Slides", "files", "Folio Notes"}));
+        QVERIFY(!places.movePin(first, first));
+        QVERIFY(!places.movePin(first, home.filePath("Downloads")));
+
+        // Folio reports a failed save without changing its in-memory order.
+        if (::geteuid() != 0) {
+            const QString folder = QFileInfo(jsonPath).absolutePath();
+            const auto permissions = QFile::permissions(folder);
+            QVERIFY(QFile::setPermissions(folder, QFile::ReadOwner | QFile::ExeOwner));
+            const auto restore = qScopeGuard([&] { QFile::setPermissions(folder, permissions); });
+            QSignalSpy failed(&places, &Places::failed);
+            QVERIFY(!places.movePin(first, second));
+            QCOMPARE(failed.count(), 1);
+            QCOMPARE(places.pinned(), reloaded.pinned());
+        }
+
+        // Moving back up places the moved pin before the destination.
+        QVERIFY(places.movePin(first, second));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        reordered = QJsonDocument::fromJson(file.readAll(), &parseError);
+        QCOMPARE(parseError.error, QJsonParseError::NoError);
+        QCOMPARE(reordered.array().at(1).toObject().value("label").toString(), QString("Folio Notes"));
+        QCOMPARE(reordered.array().at(2).toObject().value("label").toString(), QString("Duplicate label"));
+        QCOMPARE(reordered.array().at(3).toObject().value("label").toString(), QString("Slides"));
+        file.close();
     }
 
     void placesUnpinReportsSaveFailure()
@@ -224,10 +478,10 @@ private slots:
         QCOMPARE(places.pin(home.filePath("Work/folio")), QString());
         QVERIFY(places.isPinned(home.filePath("Work/folio")));
 
-        const QString gtkDir = home.filePath(".config/gtk-3.0");
-        QVERIFY(QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::ExeOwner));
-        const auto restore = qScopeGuard([gtkDir] {
-            QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString folioDir = home.filePath(".config/folio");
+        QVERIFY(QFile::setPermissions(folioDir, QFile::ReadOwner | QFile::ExeOwner));
+        const auto restore = qScopeGuard([folioDir] {
+            QFile::setPermissions(folioDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         });
 
         QSignalSpy failed(&places, &Places::failed);
@@ -248,13 +502,14 @@ private slots:
 
         const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
         QDir().mkpath(QFileInfo(bookmarks).absolutePath());
-        write(bookmarks,
+        const QByteArray legacyContents =
               QUrl::fromLocalFile(home.filePath("Work/direct")).toEncoded() + " Direct  \n"
               + QUrl::fromLocalFile(home.filePath("Work/sub/deep")).toEncoded() + " Deep\n"
               + QUrl::fromLocalFile(home.filePath("Work/sub/my space")).toEncoded() + "\n"
               + QUrl::fromLocalFile(home.filePath("Work2/other")).toEncoded() + " Sibling\n"
               + QUrl::fromLocalFile(home.filePath("OldFolder/child")).toEncoded() + " Stale\n"
-              + "sftp://studio/Work/remote Remote\n");
+              + "sftp://studio/Work/remote Remote\n";
+        write(bookmarks, legacyContents);
 
         Places places(home.path());
         QCOMPARE(places.pinned().size(), 4);
@@ -285,16 +540,20 @@ private slots:
         QCOMPARE(namesByPath.value(home.filePath("Projects/sub/my space")), QString("my space"));
         QCOMPARE(namesByPath.value(home.filePath("Work2/other")), QString("Sibling"));
 
-        QFile file(bookmarks);
+        QFile file(home.filePath(".config/folio/bookmarks.json"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QByteArray saved = file.readAll();
-        QVERIFY(saved.contains(QUrl::fromLocalFile(home.filePath("Projects/direct")).toEncoded() + " Direct  \n"));
-        QVERIFY(saved.contains("sftp://studio/Work/remote Remote"));
+        QVERIFY(saved.contains(QUrl::fromLocalFile(home.filePath("Projects/direct")).toEncoded()));
+        QVERIFY(saved.contains("\"label\": \"Direct\""));
+        QVERIFY(saved.contains("sftp://studio/Work/remote"));
         QVERIFY(saved.contains("Work2/other"));
         QVERIFY(saved.contains("OldFolder/child"));
         QVERIFY(!saved.contains("RenamedFile/child"));
         QVERIFY(!saved.contains("Work/direct"));
         QVERIFY(!saved.contains("Work/sub"));
+        QFile legacyFile(bookmarks);
+        QVERIFY(legacyFile.open(QIODevice::ReadOnly));
+        QCOMPARE(legacyFile.readAll(), legacyContents);
     }
 
     // Hide in a Home folder's sidebar menu takes it out of Home; Show in
@@ -368,7 +627,8 @@ private slots:
     {
         // The path bar shows a view as its own name, so Return on it, or
         // the name typed, goes there rather than to a folder it isn't.
-        QTemporaryDir home;
+        QTemporaryDir home, data;
+        const auto restoreData = dataHomeAt(data.path());
         Backend backend(home.path());
         backend.navigate(FolderModel::recentPath());
         QVERIFY(backend.goTyped(backend.typedPath()));
@@ -377,6 +637,7 @@ private slots:
         backend.navigate(home.path());
         QVERIFY(backend.goTyped(" recent: "));
         QCOMPARE(backend.path(), FolderModel::recentPath());
+        QTRY_VERIFY(!backend.folder()->loading());
     }
 
     void mountsGoByTheirServersName()
@@ -467,6 +728,143 @@ private slots:
         QCOMPARE(Mounter::folderFor("smb://nas/share"), QString());
     }
 
+    void sidebarReordersPinsWithMouseAndKeyboard()
+    {
+        QTemporaryDir home;
+        Places places(home.path());
+        for (const char *dir : {"Work/First", "Work/Second", "Work/Third"}) {
+            QVERIFY(QDir(home.path()).mkpath(dir));
+            QCOMPARE(places.pin(home.filePath(dir)), QString());
+        }
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        QTRY_COMPARE(backend.path(), home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{
+            {"sections", QVariantList{}},
+            {"marks", QVariantMap{}},
+        });
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                property int sidebarHeight: 480
+                width: 650; height: 480; visible: true
+                Sidebar { id: sidebar; objectName: "sidebar"; width: 190; height: win.sidebarHeight }
+                function rowNamed(name) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === name && item.clicked)
+                            return item
+                        stack.push(...item.children)
+                    }
+                    return null
+                }
+                function flickable() {
+                    return Array.from(sidebar.children).find(c => c.contentHeight !== undefined)
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarPinsTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *sidebar = root->findChild<QQuickItem *>("sidebar");
+        QVERIFY(sidebar);
+        QVariant flickResult;
+        QMetaObject::invokeMethod(root.get(), "flickable", Q_RETURN_ARG(QVariant, flickResult));
+        auto *flick = flickResult.value<QQuickItem *>();
+        QVERIFY(flick);
+        auto position = [&](const QString &name) {
+            QVariant result;
+            QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, name));
+            auto *row = result.value<QQuickItem *>();
+            return row ? row->mapToScene(QPointF(50, row->height() / 2)).toPoint() : QPoint();
+        };
+        auto order = [&]() {
+            QStringList names;
+            for (const QVariant &pin : places.pinned())
+                names << pin.toMap().value("name").toString();
+            return names;
+        };
+        auto drag = [&](const QPoint &from, const QPoint &over, const QPoint &release) {
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, from);
+            QTest::mouseMove(window, (from + over) / 2);
+            QTest::mouseMove(window, over);
+            QTest::mouseMove(window, release);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, release);
+        };
+
+        QTRY_VERIFY(!position("Third").isNull());
+        QTRY_VERIFY(position("First").y() < position("Third").y());
+        drag(position("First"), position("Third"), position("Third"));
+        QTRY_COMPARE(order(), QStringList({"Second", "Third", "First"}));
+        QCOMPARE(backend.path(), home.path());
+
+        // Reordering rebuilds the rows. Wait for their new positions.
+        QTRY_VERIFY(position("Second").y() < position("First").y());
+        drag(position("First"), position("Second"), QPoint(400, position("Second").y()));
+        QCoreApplication::processEvents();
+        QCOMPARE(order(), QStringList({"Second", "Third", "First"}));
+        drag(position("First"), position("Second"), position("Second"));
+        QTRY_COMPARE(order(), QStringList({"First", "Second", "Third"}));
+
+        // Vertical pin drags still work when the sidebar is scrollable, and
+        // drops inside the sidebar's horizontal margin still hit the pin.
+        root->setProperty("sidebarHeight", 220);
+        QTRY_VERIFY(flick->property("contentHeight").toReal() > flick->height());
+        QTRY_VERIFY(position("First").y() < position("Third").y());
+        const QPoint thirdMargin(4, position("Third").y());
+        drag(position("First"), thirdMargin, thirdMargin);
+        QTRY_COMPARE(order(), QStringList({"Second", "Third", "First"}));
+        QCOMPARE(flick->property("contentY").toReal(), 0.0);
+        QTRY_VERIFY(position("Second").y() < position("First").y());
+        drag(position("First"), position("Second"), position("Second"));
+        QTRY_COMPARE(order(), QStringList({"First", "Second", "Third"}));
+        root->setProperty("sidebarHeight", 480);
+
+        // The first pin can move down. The keyboard cursor follows it so it
+        // can be moved back up using the menu again.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+        const int pinnedAt = sidebar->property("pinnedAt").toInt();
+        sidebar->setProperty("cursor", pinnedAt);
+        for (const bool down : {true, false}) {
+            QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+            QTest::keyClick(window, Qt::Key_Down);
+            QTest::keyClick(window, Qt::Key_Down);
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_COMPARE(order(), down ? QStringList({"Second", "First", "Third"})
+                                       : QStringList({"First", "Second", "Third"}));
+            QCOMPARE(sidebar->property("cursor").toInt(), pinnedAt + (down ? 1 : 0));
+        }
+        QTRY_VERIFY(position("First").y() < position("Second").y());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, position("Second"));
+        QTRY_COMPARE(backend.path(), home.filePath("Work/Second"));
+
+        // A lone pin isn't draggable.
+        places.unpin(home.filePath("Work/Second"));
+        places.unpin(home.filePath("Work/Third"));
+        QTRY_COMPARE(order(), QStringList({"First"}));
+        QTRY_VERIFY(!position("First").isNull());
+        const QPoint lone = position("First");
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, lone);
+        QTest::mouseMove(window, lone + QPoint(0, 20));
+        QTest::mouseMove(window, lone + QPoint(0, 40));
+        QCoreApplication::processEvents();
+        QVERIFY(!sidebar->property("draggedPin").value<QQuickItem *>());
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, lone + QPoint(0, 40));
+    }
+
     void sidebarMenusSurviveDelegateRebuildAndPositionInLtrAndRtl()
     {
         QTemporaryDir home;
@@ -493,10 +891,12 @@ private slots:
                 property var views: []
                 property var devices: []
                 signal failed(string message)
+                signal mounted(string volume, string root, string identity, string volumeKey)
                 function unpin(path) {}
                 function hideFromHome(path) {}
                 function pin(path) { return "" }
                 function eject(path) {}
+                function mount(volume, identity, volumeKey) {}
                 function reset() {
                     places = [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
                     pinned = [{ name: "Work", path: "/tmp/work", icon: "folder" }]
@@ -728,7 +1128,7 @@ private slots:
 
     void placesListOnlyPhysicalDrives()
     {
-        const QList<Places::Mount> mounts{
+        QList<Places::Mount> mounts{
             {"/", "/dev/mapper/root", "btrfs", ""},
             {"/home", "/dev/mapper/root", "btrfs", ""},
             {"/.snapshots", "/dev/mapper/root", "btrfs", ""},
@@ -740,33 +1140,324 @@ private slots:
             {"/mnt/archive", "/dev/sda1", "ext4", ""},
             {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
             {"/run/media/me/Photos/again", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Backup", "/dev/sdb2", "ext4", "Backup"},
             {"/run/user/1000/gvfs", "gvfsd-fuse", "fuse.gvfsd-fuse", ""},
         };
-        const auto drives = Places::physicalDrives(mounts, "/dev/mapper/root");
-        QCOMPARE(drives.size(), 2);
+        mounts[9].identity = mounts[10].identity = mounts[11].identity = "whole-usb-drive";
+        const auto drives = Places::physicalDrives(mounts);
+        QCOMPARE(drives.size(), 3);
         QCOMPARE(drives.at(0).toMap().value("name").toString(), QString("archive"));
         QCOMPARE(drives.at(1).toMap().value("name").toString(), QString("Photos"));
         QCOMPARE(drives.at(1).toMap().value("path").toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(drives.at(2).toMap().value("name").toString(), QString("Backup"));
+        QCOMPARE(drives.at(1).toMap().value("identity").toString(), QString("whole-usb-drive"));
+        QCOMPARE(drives.at(2).toMap().value("identity").toString(), QString("whole-usb-drive"));
     }
 
     void drivesSayHowTheyreLetGoOf()
     {
         // A stick or card is ejected, so it's safe to pull out; a disk that
-        // can only be unmounted is unmounted; one GIO can't let go of (only
-        // fstab knows it) has no button at all.
+        // can only be unmounted is unmounted; one UDisks can't release has
+        // no button at all.
         Places::Mount stick{"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"};
         stick.canEject = stick.canUnmount = true;
         stick.free = 120'000'000'000;
         Places::Mount disk{"/run/media/me/Backup", "/dev/sdc1", "ext4", "Backup"};
         disk.canUnmount = true;
         const Places::Mount fixed{"/mnt/archive", "/dev/sda1", "ext4", ""};
-        const auto drives = Places::physicalDrives({stick, disk, fixed}, "/dev/nvme0n1p2");
+        const auto drives = Places::physicalDrives({stick, disk, fixed});
         QCOMPARE(drives.size(), 3);
         QCOMPARE(drives.at(0).toMap().value("release").toString(), QString("eject"));
         QCOMPARE(drives.at(1).toMap().value("release").toString(), QString("unmount"));
         QCOMPARE(drives.at(2).toMap().value("release").toString(), QString());
         QCOMPARE(drives.at(0).toMap().value("free").toLongLong(), 120'000'000'000);
         QCOMPARE(drives.at(2).toMap().value("free").toLongLong(), -1);
+    }
+
+    void driveRowsKeepUDisksIdentityAndMounts()
+    {
+        Places::Mount stick{"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"};
+        stick.canEject = true;
+        stick.identity = "stable-drive-id";
+        stick.mounts = {"/run/media/me/Photos", "/run/media/me/Backup"};
+
+        const auto drives = Places::physicalDrives({stick});
+        QCOMPARE(drives.size(), 1);
+        const QVariantMap drive = drives.first().toMap();
+        QCOMPARE(drive.value("identity").toString(), QString("stable-drive-id"));
+        QCOMPARE(drive.value("mounts").toStringList(), stick.mounts);
+    }
+
+    void placesFilterUDisksVolumesAndNamePartitions()
+    {
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+        const QString drv = "/org/freedesktop/UDisks2/drives/";
+        Disks::Objects objects;
+
+        // 1. System NVMe disk: must never appear.
+        objects[at + "nvme0n1"] = {{"Block", {{"Device", "/dev/nvme0n1"}, {"Drive", drv + "sys"}, {"Size", 500'000'000'000LL}, {"HintSystem", true}}}};
+        objects[at + "nvme0n1p1"] = {{"Block", {{"Device", "/dev/nvme0n1p1"}, {"Drive", drv + "sys"}, {"Size", 499'000'000'000LL}, {"IdUsage", "filesystem"}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList{"/"}}}}};
+        objects[drv + "sys"] = {{"Drive", {{"Model", "System NVMe"}}}};
+
+        // 2. Whole disk with HintIgnore: excluded from sidebar.
+        objects[at + "sdd"] = {{"Block", {{"Device", "/dev/sdd"}, {"Drive", drv + "ignored"}, {"Size", 16'000'000'000LL}, {"HintIgnore", true}}}};
+        objects[at + "sdd1"] = {{"Block", {{"Device", "/dev/sdd1"}, {"Drive", drv + "ignored"}, {"Size", 15'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Hidden"}}},
+                                {"Partition", {{"Table", at + "sdd"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/hidden"}}}}};
+        objects[drv + "ignored"] = {{"Drive", {{"Model", "Hidden Disk"}}}};
+
+        // 3. Internal data disk (HintSystem=true, non-system mounts): two unlabeled data
+        //    partitions keep their mount folder names, and a HintIgnore recovery partition is skipped.
+        objects[at + "sda"] = {{"Block", {{"Device", "/dev/sda"}, {"Drive", drv + "data"}, {"Size", 2'000'000'000'000LL}, {"HintSystem", true}}}};
+        objects[at + "sda1"] = {{"Block", {{"Device", "/dev/sda1"}, {"Drive", drv + "data"}, {"Size", 1'000'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "uuid-1"}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/archive"}}}}};
+        objects[at + "sda2"] = {{"Block", {{"Device", "/dev/sda2"}, {"Drive", drv + "data"}, {"Size", 900'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "uuid-2"}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/games"}}}}};
+        objects[at + "sda3"] = {{"Block", {{"Device", "/dev/sda3"}, {"Drive", drv + "data"}, {"Size", 500'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "RECOVERY"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/mnt/recovery"}}}}};
+        objects[drv + "data"] = {{"Drive", {{"Id", "SAMSUNG-870-EVO"}, {"Model", "Samsung 870 EVO"}}}};
+
+        // 4. Removable USB stick: one labeled partition (mounted twice), one unlabeled UUID-mounted partition.
+        objects[at + "sdb"] = {{"Block", {{"Device", "/dev/sdb"}, {"Drive", drv + "usb"}, {"Size", 64'000'000'000LL}}}};
+        objects[at + "sdb1"] = {{"Block", {{"Device", "/dev/sdb1"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Photos"}, {"IdType", "exfat"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/Photos/again", "/run/media/me/Photos"}}}}};
+        objects[at + "sdb2"] = {{"Block", {{"Device", "/dev/sdb2"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdUUID", "7c4f9b2a-1234"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/7c4f9b2a-1234"}}}}};
+        objects[drv + "usb"] = {{"Drive", {{"Id", "SanDisk-Ultra-1"}, {"Vendor", "SanDisk"}, {"Model", "Ultra"}, {"Removable", true}, {"CanPowerOff", true}, {"ConnectionBus", "usb"}}}};
+
+        // 5. LUKS USB stick: visible unlocked volume + ignored LUKS backing partition.
+        objects[at + "sdc"] = {{"Block", {{"Device", "/dev/sdc"}, {"Drive", drv + "luks"}, {"Size", 64'000'000'000LL}}}};
+        objects[at + "sdc1"] = {{"Block", {{"Device", "/dev/sdc1"}, {"Drive", drv + "luks"}, {"Size", 32'000'000'000LL}, {"IdUsage", "crypto"}, {"IdUUID", "luks-1"}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d2"] = {{"Block", {{"Device", "/dev/dm-2"}, {"Drive", "/"}, {"Size", 31'900'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Vault"}, {"CryptoBackingDevice", at + "sdc1"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/Vault"}}}}};
+        objects[at + "sdc2"] = {{"Block", {{"Device", "/dev/sdc2"}, {"Drive", drv + "luks"}, {"Size", 1'000'000'000LL}, {"IdUsage", "crypto"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d3"] = {{"Block", {{"Device", "/dev/dm-3"}, {"Drive", "/"}, {"Size", 900'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "SecretIgnored"}, {"CryptoBackingDevice", at + "sdc2"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/SecretIgnored"}}}}};
+        objects[drv + "luks"] = {{"Drive", {{"Id", "Kingston-1"}, {"Model", "Kingston"}, {"Removable", true}, {"CanPowerOff", true}, {"ConnectionBus", "usb"}}}};
+
+        // 6. Optical DVD drive (ejectable, cannot power off).
+        objects[at + "sr0"] = {{"Block", {{"Device", "/dev/sr0"}, {"Drive", drv + "dvd"}, {"Size", 4'700'000'000LL}, {"ReadOnly", true}, {"IdUsage", "filesystem"}, {"IdLabel", "MY_DVD"}}},
+                               {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/MY_DVD"}}}}};
+        objects[drv + "dvd"] = {{"Drive", {{"Id", "DVD-1"}, {"Model", "DVD-RW"}, {"Optical", true}, {"Removable", true}, {"Ejectable", true}, {"CanPowerOff", false}}}};
+
+        const QList<Disk> disks = Disks::parse(objects);
+        const QList<Places::Mount> mounted{
+            {"/", "/dev/nvme0n1p1", "ext4", ""},
+            {"/mnt/hidden", "/dev/sdd1", "ext4", "Hidden"},
+            {"/mnt/archive", "/dev/sda1", "ext4", ""},
+            {"/mnt/games", "/dev/sda2", "ext4", ""},
+            {"/mnt/recovery", "/dev/sda3", "vfat", "RECOVERY"},
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Photos/again", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/7c4f9b2a-1234", "/dev/sdb2", "ext4", ""},
+            {"/run/media/me/Vault", "/dev/dm-2", "ext4", "Vault"},
+            {"/run/media/me/SecretIgnored", "/dev/dm-3", "ext4", "SecretIgnored"},
+            {"/run/media/me/MY_DVD", "/dev/sr0", "iso9660", "MY_DVD"},
+            // Unmatched LVM logical volume (no UDisks Drive) stays navigable;
+            // another mount of the root device is excluded.
+            {"/mnt/lvm-data", "/dev/mapper/vgdata-archive", "ext4", ""},
+            {"/mnt/root-subvol", "/dev/mapper/vgsys-root", "btrfs", ""},
+        };
+
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks(disks, mounted, "/dev/mapper/vgsys-root"));
+        QCOMPARE(rows.size(), 7);
+
+        // Internal data disk: separate mount-folder names, unmount only their own mount.
+        QCOMPARE(rows.at(0).toMap().value("name").toString(), QString("archive"));
+        QCOMPARE(rows.at(0).toMap().value("release").toString(), QString("unmount"));
+        QCOMPARE(rows.at(0).toMap().value("mounts").toStringList(), QStringList{"/mnt/archive"});
+        QCOMPARE(rows.at(1).toMap().value("name").toString(), QString("games"));
+        QCOMPARE(rows.at(1).toMap().value("release").toString(), QString("unmount"));
+        QCOMPARE(rows.at(1).toMap().value("mounts").toStringList(), QStringList{"/mnt/games"});
+
+        // USB stick: labeled partition collapses bind mount; unlabeled UUID partition gets drive name;
+        // both carry the whole disk's mounts for eject.
+        QCOMPARE(rows.at(2).toMap().value("name").toString(), QString("Photos"));
+        QCOMPARE(rows.at(2).toMap().value("path").toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(rows.at(2).toMap().value("release").toString(), QString("eject"));
+        QCOMPARE(rows.at(3).toMap().value("name").toString(), QString("SanDisk Ultra"));
+        QCOMPARE(rows.at(3).toMap().value("path").toString(), QString("/run/media/me/7c4f9b2a-1234"));
+        QCOMPARE(rows.at(3).toMap().value("identity").toString(), rows.at(2).toMap().value("identity").toString());
+        QVERIFY(rows.at(2).toMap().value("mounts").toStringList().contains("/run/media/me/7c4f9b2a-1234"));
+
+        // Unlocked LUKS volume (ignored backing partition filtered out).
+        QCOMPARE(rows.at(4).toMap().value("name").toString(), QString("Vault"));
+        QCOMPARE(rows.at(4).toMap().value("release").toString(), QString("eject"));
+
+        // Optical DVD.
+        QCOMPARE(rows.at(5).toMap().value("name").toString(), QString("MY_DVD"));
+        QCOMPARE(rows.at(5).toMap().value("release").toString(), QString("eject"));
+
+        // Unmatched LVM data volume stays visible without a release action.
+        QCOMPARE(rows.at(6).toMap().value("name").toString(), QString("lvm-data"));
+        QCOMPARE(rows.at(6).toMap().value("release").toString(), QString());
+
+        // Overmounted path: only the topmost block device gets the sidebar row and identity.
+        Disk under = sanDisk();
+        under.identity = "under-disk";
+        under.mounts = {"/mnt/shared"};
+        under.volumes = {{at + "sdb1", "/dev/sdb1", "exfat", "Under", "u1", {"/mnt/shared"}, false}};
+        Disk over = otherStick();
+        over.block = at + "sdc";
+        over.device = "/dev/sdc";
+        over.identity = "over-disk";
+        over.mounts = {"/mnt/shared"};
+        over.volumes = {{at + "sdc1", "/dev/sdc1", "ext4", "Over", "u2", {"/mnt/shared"}, false}};
+        const QVariantList stacked = Places::physicalDrives(Places::mountsForDisks(
+            {under, over}, {{"/mnt/shared", "/dev/sdb1", "exfat", "Under"}, {"/mnt/shared", "/dev/sdc1", "ext4", "Over"}}));
+        QCOMPARE(stacked.size(), 1);
+        QCOMPARE(stacked.first().toMap().value("name").toString(), QString("Over"));
+        QCOMPARE(stacked.first().toMap().value("identity").toString(), QString("over-disk"));
+    }
+
+    void placesEjectAndUnmountThroughUDisks()
+    {
+        QTemporaryDir home;
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+
+        // Multi-partition ejectable USB stick with an unlocked LUKS partition.
+        Disk stick = sanDisk();
+        stick.mounts = {"/run/media/me/Photos", "/run/media/me/Vault"};
+        stick.filesystems = {at + "sdb1", at + "dm_2d1"};
+        stick.unlocked = {at + "sdb2"};
+        stick.volumes = {
+            {at + "sdb1", "/dev/sdb1", "exfat", "Photos", "u1", {"/run/media/me/Photos"}, false},
+            {at + "dm_2d1", "/dev/dm-1", "ext4", "Vault", "u2", {"/run/media/me/Vault"}, false},
+        };
+
+        // Multi-partition non-ejectable internal disk.
+        Disk internal;
+        internal.block = at + "sda";
+        internal.drive = "/org/freedesktop/UDisks2/drives/Samsung";
+        internal.device = "/dev/sda";
+        internal.identity = at + "sda Samsung-1";
+        internal.hintSystem = true;
+        internal.mounts = {"/mnt/archive", "/mnt/games"};
+        internal.filesystems = {at + "sda1", at + "sda2"};
+        internal.volumes = {
+            {at + "sda1", "/dev/sda1", "ext4", "", "a1", {"/mnt/archive"}, false},
+            {at + "sda2", "/dev/sda2", "ext4", "", "a2", {"/mnt/games"}, false},
+        };
+
+        auto fake = fakeDisks({stick, internal});
+        Places places(home.path());
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+
+        const QList<Places::Mount> mounted{
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Vault", "/dev/dm-1", "ext4", "Vault"},
+            {"/mnt/archive", "/dev/sda1", "ext4", ""},
+            {"/mnt/games", "/dev/sda2", "ext4", ""},
+        };
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks({stick, internal}, mounted));
+        places.m_devices = rows;
+
+        // 1. Stale identity from a menu before a swap does nothing.
+        places.eject("/run/media/me/Photos", "stale-identity");
+        QVERIFY(fake->calls.isEmpty());
+
+        // 2. Ejecting one partition of the USB stick leaves all its mounts, blocks
+        //    duplicate ejects from its sibling row, unmounts all filesystems, locks
+        //    LUKS, and ejects the drive.
+        std::atomic<bool> inUnmount = false, proceed = false;
+        fake->during = [&](const QString &method) {
+            if (method == "unmount" && !inUnmount.exchange(true)) {
+                while (!proceed)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        QSignalSpy releasing(&places, &Places::releasing), failed(&places, &Places::failed);
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_VERIFY(inUnmount);
+        // Sibling row click while eject is in flight must be ignored.
+        places.eject("/run/media/me/Vault", stick.identity);
+        proceed = true;
+        QTRY_VERIFY(places.m_releasingIdentities.isEmpty());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(releasing.count(), 2);
+        QCOMPARE(releasing.at(0).at(0).toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(releasing.at(1).at(0).toString(), QString("/run/media/me/Vault"));
+        QCOMPARE(fake->calls, (QStringList{"unmount " + at + "sdb1", "unmount " + at + "dm_2d1",
+                                           "lock " + at + "sdb2", "eject " + at + "sdb"}));
+
+        // 3. Unmounting one partition on a fixed disk leaves and unmounts ONLY that partition.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        releasing.clear();
+        places.eject("/mnt/archive", internal.identity);
+        QTRY_VERIFY(places.m_releasingRoots.isEmpty());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(releasing.count(), 1);
+        QCOMPARE(releasing.at(0).at(0).toString(), QString("/mnt/archive"));
+        QCOMPARE(fake->calls, QStringList{"unmount " + at + "sda1"});
+
+        // 4. Busy unmount reports the partition name with an Unmount error message.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->refuse["unmount"] = "Something is still using it.";
+        places.eject("/mnt/archive", internal.identity);
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(failed.at(0).at(0).toString(), QString("Couldn't unmount archive: Something is still using it."));
+
+        // 5. Swapping the stick during the first unmount aborts before touching
+        //    later partitions, lock(), or eject().
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->refuse.clear();
+        fake->during = [&](const QString &method) {
+            if (method == "unmount")
+                fake->disks = {otherStick(), internal};
+        };
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_COMPARE(failed.count(), 2);
+        QCOMPARE(failed.at(1).at(0).toString(), QString("Couldn't eject Photos: The drive was changed or removed."));
+        QCOMPARE(fake->calls, QStringList{"unmount " + at + "sdb1"});
+
+        // 6. A disk that acquired a system mount since refresh is never released.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        Disk nowSystem = stick;
+        nowSystem.mounts << "/srv";
+        fake->disks = {nowSystem, internal};
+        places.eject("/run/media/me/Photos", stick.identity);
+        QTRY_COMPARE(failed.count(), 3);
+        QCOMPARE(failed.at(2).at(0).toString(), QString("Couldn't eject Photos: The drive was changed or removed."));
+        QVERIFY(fake->calls.isEmpty());
+
+        // 7. Nested mounts on the same ejectable drive unmount children before parents.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        Disk nested = sanDisk();
+        nested.mounts = {"/mnt/usb", "/mnt/usb/backup"};
+        nested.filesystems = {at + "sdb1", at + "sdb2"};
+        nested.volumes = {
+            {at + "sdb1", "/dev/sdb1", "exfat", "USB", "u1", {"/mnt/usb"}, false},
+            {at + "sdb2", "/dev/sdb2", "ext4", "Backup", "u2", {"/mnt/usb/backup"}, false},
+        };
+        fake->disks = {nested};
+        fake->calls.clear();
+        places.m_devices = Places::physicalDrives(Places::mountsForDisks(
+            {nested}, {{"/mnt/usb", "/dev/sdb1", "exfat", "USB"}, {"/mnt/usb/backup", "/dev/sdb2", "ext4", "Backup"}}));
+        places.eject("/mnt/usb", nested.identity);
+        QTRY_VERIFY(places.m_releasingIdentities.isEmpty());
+        QCOMPARE(failed.count(), 3);
+        QCOMPARE(fake->calls, (QStringList{"unmount " + at + "sdb2", "unmount " + at + "sdb1", "eject " + at + "sdb"}));
     }
 
     void disksParseWholeDisksFromUdisks()
@@ -1792,6 +2483,7 @@ private slots:
                     }
                     property QtObject places: QtObject {
                         signal failed(string message)
+                        signal mounted(string volume, string root, string identity, string volumeKey)
                         property string home: "/tmp"
                         property var places: [{ name: "Docs", path: win.docsPath, icon: "folder" }]
                         property var pinned: []
@@ -1799,6 +2491,7 @@ private slots:
                         property var devices: []
                         function unpin(p) {}
                         function hideFromHome(p) {}
+                        function mount(volume, identity, volumeKey) {}
                     }
                     property QtObject plugins: QtObject {
                         property var sections: []
@@ -1902,15 +2595,23 @@ private slots:
                     property string docsPath: ""
                     property var leftCalls: []
                     property var rightCalls: []
+                    // What the stand-in file work says a drop did (MoveAction, CopyAction, or IgnoreAction).
+                    property int dropResult: Qt.MoveAction
+                    property var leftHover: []
+                    property var rightHover: []
                     property QtObject fileOps: QtObject {
                         function canDrop(urls, folder) { win.leftCalls = win.leftCalls.concat(["canDrop:" + folder]); return true }
-                        function dropInto(urls, folder) { win.leftCalls = win.leftCalls.concat(["dropInto:" + folder]) }
+                        function dropInto(urls, folder) { win.leftCalls = win.leftCalls.concat(["dropInto:" + folder]); return win.dropResult }
+                        function hoverDrop(urls, folder) { win.leftHover = win.leftHover.concat(["hover:" + folder]) }
+                        function leaveDrop(folder) { win.leftHover = win.leftHover.concat(["leave:" + folder]) }
                         function localPaths(urls) { return urls.map(u => u.toString().replace("file:" + "/" + "/", "")) }
                         function trash(paths) { win.leftCalls = win.leftCalls.concat(["trash:" + paths.join(",")]) }
                     }
                     property QtObject rightOps: QtObject {
                         function canDrop(urls, folder) { win.rightCalls = win.rightCalls.concat(["canDrop:" + folder]); return true }
-                        function dropInto(urls, folder) { win.rightCalls = win.rightCalls.concat(["dropInto:" + folder]) }
+                        function dropInto(urls, folder) { win.rightCalls = win.rightCalls.concat(["dropInto:" + folder]); return win.dropResult }
+                        function hoverDrop(urls, folder) { win.rightHover = win.rightHover.concat(["hover:" + folder]) }
+                        function leaveDrop(folder) { win.rightHover = win.rightHover.concat(["leave:" + folder]) }
                         function localPaths(urls) { return urls.map(u => u.toString().replace("file:" + "/" + "/", "")) }
                         function trash(paths) { win.rightCalls = win.rightCalls.concat(["trash:" + paths.join(",")]) }
                     }
@@ -1929,11 +2630,13 @@ private slots:
                     }
                     property QtObject places: QtObject {
                         signal failed(string message)
+                        signal mounted(string volume, string root, string identity, string volumeKey)
                         property string home: "/tmp"
                         property var places: [{ name: "Documents", path: win.docsPath, icon: "folder" }]
                         property var pinned: []
                         property var views: [{ name: "Trash", path: "trash:", icon: "trash" }]
                         property var devices: []
+                        function mount(volume, identity, volumeKey) {}
                     }
                     property QtObject plugins: QtObject {
                         property var sections: []
@@ -1973,16 +2676,19 @@ private slots:
             QTRY_VERIFY((trashRow = rowNamed("Trash")) != nullptr);
             QTRY_VERIFY(docsRow->height() > 0 && trashRow->height() > 0);
 
-            auto dropFileOn = [&](QQuickItem *row) {
+            // What the drop told the app the files came from.
+            Qt::DropAction answered = Qt::IgnoreAction;
+            auto dropFileOn = [&](QQuickItem *row, Qt::DropActions offered = Qt::MoveAction, bool expectAccepted = true) {
                 QMimeData data;
                 data.setUrls({QUrl::fromLocalFile(samplePath)});
                 const QPointF at = row->mapToItem(window->contentItem(), QPointF(row->width() / 2.0, row->height() / 2.0));
-                QDragEnterEvent enter(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QDragEnterEvent enter(at, offered, &data, Qt::LeftButton, Qt::NoModifier);
                 QGuiApplication::sendEvent(window, &enter);
                 QVERIFY(enter.isAccepted());
-                QDropEvent drop(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QDropEvent drop(at, offered, &data, Qt::LeftButton, Qt::NoModifier);
                 QGuiApplication::sendEvent(window, &drop);
-                QVERIFY(drop.isAccepted());
+                QCOMPARE(drop.isAccepted(), expectAccepted);
+                answered = drop.dropAction();
             };
 
             dropFileOn(docsRow);
@@ -1990,14 +2696,53 @@ private slots:
                      qPrintable(window->property("leftCalls").toStringList().join(", ")));
             QVERIFY(window->property("rightCalls").toStringList().contains("canDrop:" + docsPath));
             QVERIFY(window->property("rightCalls").toStringList().contains("dropInto:" + docsPath));
+            // Moved, the source hears of a move.
+            QCOMPARE(answered, Qt::MoveAction);
+
+            // Copied (Ctrl held, or onto another drive), a source that
+            // offers both hears of a copy, and one that offers only a move
+            // hears that nothing was done to its files: it never removes
+            // originals that were only copied.
+            window->setProperty("dropResult", int(Qt::CopyAction));
+            dropFileOn(docsRow, Qt::MoveAction | Qt::CopyAction);
+            QCOMPARE(answered, Qt::CopyAction);
+            dropFileOn(docsRow, Qt::MoveAction);
+            QCOMPARE(answered, Qt::IgnoreAction);
+            // Refused (e.g. busy), the drop is not accepted at all.
+            window->setProperty("dropResult", int(Qt::IgnoreAction));
+            dropFileOn(docsRow, Qt::MoveAction, false);
+            window->setProperty("dropResult", int(Qt::MoveAction));
+            dropFileOn(docsRow, Qt::MoveAction | Qt::CopyAction);
+            QCOMPARE(answered, Qt::MoveAction);
 
             dropFileOn(trashRow);
             QVERIFY2(window->property("leftCalls").toStringList().isEmpty(),
                      qPrintable(window->property("leftCalls").toStringList().join(", ")));
             QVERIFY(window->property("rightCalls").toStringList().contains("trash:" + samplePath));
 
+            // Switching panes mid-drag leaves the drop hint on the old FileOps
+            // and transfers it to the newly active pane.
+            window->setProperty("leftHover", QVariantList());
+            window->setProperty("rightHover", QVariantList());
+            {
+                QMimeData data;
+                data.setUrls({QUrl::fromLocalFile(samplePath)});
+                const QPointF at = docsRow->mapToItem(window->contentItem(), QPointF(docsRow->width() / 2.0, docsRow->height() / 2.0));
+                QDragEnterEvent enter(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QGuiApplication::sendEvent(window, &enter);
+                QVERIFY(enter.isAccepted());
+                QCOMPARE(window->property("rightHover").toStringList(), QStringList{"hover:" + docsPath});
+                sidebar->setProperty("pane", QVariant::fromValue<QObject *>(nullptr));
+                QCOMPARE(window->property("rightHover").toStringList(),
+                         QStringList({"hover:" + docsPath, "leave:" + docsPath}));
+                QCOMPARE(window->property("leftHover").toStringList(), QStringList{"hover:" + docsPath});
+                QDragLeaveEvent leave;
+                QGuiApplication::sendEvent(window, &leave);
+                QCOMPARE(window->property("leftHover").toStringList(),
+                         QStringList({"hover:" + docsPath, "leave:" + docsPath}));
+            }
+
             // Null pane falls back safely to context fileOps.
-            sidebar->setProperty("pane", QVariant::fromValue<QObject *>(nullptr));
             QCOMPARE(sidebar->property("targetFileOps").value<QObject *>(),
                      window->property("fileOps").value<QObject *>());
             dropFileOn(docsRow);
@@ -2019,6 +2764,1097 @@ private slots:
             QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
             QCOMPARE(f.sidebar->property("targetFileOps").value<QObject *>(), leftOps);
         }
+    }
+
+    void sidebarRecentsContextMenuOpensAtPointerAndClearsRecents()
+    {
+        QTemporaryDir home;
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{
+            {"sections", QVariantList{}},
+            {"marks", QVariantMap{}},
+        });
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+
+        QQmlComponent placesComponent(&engine);
+        placesComponent.setData(R"(
+            import QtQuick
+            QtObject {
+                property string home: "/tmp/home"
+                property var places: [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
+                property var pinned: []
+                property var views: [
+                    { path: "recent:", icon: "recent" },
+                    { path: "/tmp/trash", icon: "trash" }
+                ]
+                property var devices: []
+                signal failed(string message)
+                signal mounted(string volume, string root, string identity, string volumeKey)
+                function unpin(path) {}
+                function hideFromHome(path) {}
+                function pin(path) { return "" }
+                function eject(path) {}
+                function mount(volume, identity, volumeKey) {}
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/MockRecentsPlaces.qml"));
+        std::unique_ptr<QObject> mockPlaces(placesComponent.create());
+        QVERIFY2(mockPlaces, qPrintable(placesComponent.errorString()));
+        engine.rootContext()->setContextProperty("places", mockPlaces.get());
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import QtQuick.Layouts
+            Window {
+                id: win
+                property bool mirrored: false
+                property int cleared: 0
+                width: 800; height: 600; visible: true
+                LayoutMirroring.enabled: mirrored
+                LayoutMirroring.childrenInherit: true
+
+                QtObject {
+                    id: mockBackend
+                    property string path: "/tmp/home/Documents"
+                    function navigate(p) { path = p }
+                    function open(p) { path = p }
+                    function showMessage(m) {}
+                    function clearRecents() { win.cleared++ }
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    spacing: 0
+                    Sidebar {
+                        id: sidebar
+                        objectName: "sidebar"
+                        target: mockBackend
+                        Layout.preferredWidth: 190
+                        Layout.fillHeight: true
+                    }
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                    }
+                }
+
+                function loaderFor(suffix) {
+                    return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith(suffix))
+                }
+                function rowNamed(label) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === label && item.clicked)
+                            return item
+                        for (let i = 0; i < item.children.length; ++i)
+                            stack.push(item.children[i])
+                    }
+                    return null
+                }
+                function menuBounds(menu) {
+                    const bg = menu.background
+                    const topLeft = bg.mapToItem(null, 0, 0)
+                    return Qt.rect(topLeft.x, topLeft.y, bg.width, bg.height)
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarRecentsMenuTest.qml"));
+
+        for (const bool mirrored : {false, true}) {
+            std::unique_ptr<QObject> root(component.createWithInitialProperties({{"mirrored", mirrored}}));
+            QVERIFY2(root, qPrintable(component.errorString()));
+            auto *window = qobject_cast<QQuickWindow *>(root.get());
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+
+            auto *sidebar = root->findChild<QQuickItem *>("sidebar");
+            QVERIFY(sidebar);
+
+            auto loaderFor = [&](const QString &suffix) -> QQuickItem * {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "loaderFor", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, suffix));
+                return out.value<QQuickItem *>();
+            };
+            auto rowNamed = [&](const QString &label) -> QQuickItem * {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, label));
+                return out.value<QQuickItem *>();
+            };
+            auto menuBounds = [&](QObject *menu) -> QRectF {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "menuBounds", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, QVariant::fromValue(menu)));
+                return out.toRectF();
+            };
+
+            QQuickItem *recentLoader = loaderFor("RecentMenu.qml");
+            QQuickItem *recentsRow = rowNamed("Recents");
+            QQuickItem *trashRow = rowNamed("Trash");
+            QVERIFY(recentLoader && recentsRow && trashRow);
+            QTRY_VERIFY(recentsRow->y() > 0 && trashRow->y() > recentsRow->y());
+
+            // Right-clicking Trash does not open RecentMenu.
+            const QPointF trashClick = trashRow->mapToItem(nullptr, QPointF(trashRow->width() / 2.0, trashRow->height() / 2.0));
+            QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, trashClick.toPoint());
+            QCoreApplication::processEvents();
+            QVERIFY(!recentLoader->property("active").toBool());
+
+            // Right-clicking Recents opens RecentMenu at the pointer, not offset to row midpoint.
+            const qreal localX = mirrored ? recentsRow->width() - 32.0 : 32.0;
+            const QPointF recentClick = recentsRow->mapToItem(nullptr, QPointF(localX, recentsRow->height() / 2.0));
+            QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, recentClick.toPoint());
+            QTRY_VERIFY(recentLoader->property("active").toBool());
+            QObject *recentMenu = recentLoader->property("item").value<QObject *>();
+            QVERIFY(recentMenu);
+            QTRY_VERIFY(recentMenu->property("visible").toBool());
+            QCOMPARE(recentMenu->property("parent").value<QQuickItem *>(), recentLoader);
+            QCOMPARE(recentMenu->property("trackShift").toBool(), false);
+            const QRectF r = menuBounds(recentMenu);
+            QVERIFY2(std::abs((mirrored ? r.right() : r.left()) - recentClick.x()) <= 2.0,
+                     qPrintable(QString("RecentMenu mirrored=%1 edge=%2 clickX=%3")
+                                    .arg(mirrored).arg(mirrored ? r.right() : r.left()).arg(recentClick.x())));
+
+            // Triggering "Clear Recents" calls target.clearRecents().
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_VERIFY(!recentMenu->property("visible").toBool());
+            QCOMPARE(root->property("cleared").toInt(), 1);
+
+            // Keyboard shortcut on Recents opens beside the row; on Trash it does not.
+            QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+            const int viewsAt = sidebar->property("viewsAt").toInt();
+            sidebar->setProperty("cursor", viewsAt + 1);
+            QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+            QCoreApplication::processEvents();
+            QVERIFY(!recentMenu->property("visible").toBool());
+
+            sidebar->setProperty("cursor", viewsAt);
+            QTest::keyClick(window, Qt::Key_F10, Qt::ShiftModifier);
+            QTRY_VERIFY(recentMenu->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(recentMenu, "close"));
+            QTRY_VERIFY(!recentMenu->property("visible").toBool());
+        }
+    }
+
+    void unmountedDrivesListedAfterMountedOnes()
+    {
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+        const QString drv = "/org/freedesktop/UDisks2/drives/";
+        Disks::Objects objects;
+
+        // 1. Dual-boot system NVMe: ESP (/boot, HintIgnore), LUKS root (/),
+        //    active swap, a mounted non-system Linux partition (unmount-only,
+        //    never ejectable), and an unmounted Windows partition.
+        objects[at + "nvme0n1"] = {{"Block", {{"Device", "/dev/nvme0n1"}, {"Drive", drv + "sys"}, {"Size", 1'000'000'000'000LL}, {"HintSystem", true}}},
+                                   {"PartitionTable", {{"Type", "gpt"}}}};
+        objects[at + "nvme0n1p1"] = {{"Block", {{"Device", "/dev/nvme0n1p1"}, {"Drive", drv + "sys"}, {"Size", 1'000'000'000LL}, {"IdUsage", "filesystem"}, {"HintIgnore", true}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList{"/boot"}}}}};
+        objects[at + "nvme0n1p2"] = {{"Block", {{"Device", "/dev/nvme0n1p2"}, {"Drive", drv + "sys"}, {"Size", 500'000'000'000LL}, {"IdUsage", "crypto"}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Encrypted", {}}};
+        objects[at + "dm_2d0"] = {{"Block", {{"Device", "/dev/dm-0"}, {"Drive", "/"}, {"Size", 499'000'000'000LL}, {"IdUsage", "filesystem"}, {"CryptoBackingDevice", at + "nvme0n1p2"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList{"/", "/home"}}}}};
+        objects[at + "nvme0n1p3"] = {{"Block", {{"Device", "/dev/nvme0n1p3"}, {"Drive", drv + "sys"}, {"Size", 200'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ntfs"}, {"IdLabel", "Windows"}, {"HintSystem", true}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "nvme0n1p4"] = {{"Block", {{"Device", "/dev/nvme0n1p4"}, {"Drive", drv + "sys"}, {"Size", 200'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"IdLabel", "LinuxD"}, {"HintSystem", true}, {"Configuration", QStringList{"/home/linuxd"}}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/LinuxD"}}}}};
+        objects[at + "nvme0n1p5"] = {{"Block", {{"Device", "/dev/nvme0n1p5"}, {"Drive", drv + "sys"}, {"Size", 8'000'000'000LL}, {"IdUsage", "other"}, {"IdType", "swap"}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Swapspace", {{"Active", true}}}};
+        // Separate noauto /boot entry in fstab with HintIgnore=false: still excluded.
+        objects[at + "nvme0n1p6"] = {{"Block", {{"Device", "/dev/nvme0n1p6"}, {"Drive", drv + "sys"}, {"Size", 1'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "BootNoAuto"}, {"Configuration", QStringList{"/boot"}}}},
+                                     {"Partition", {{"Table", at + "nvme0n1"}}},
+                                     {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "sys"] = {{"Drive", {{"Id", "NVME-SYS"}, {"Model", "System NVMe"}}}};
+
+        // 2. Secondary internal disk: two unlabeled unmounted partitions stay distinct
+        //    as device names (including one configured for a non-system /mnt/archive fstab
+        //    mount); HintIgnore recovery and LVM PV are excluded.
+        objects[at + "sda"] = {{"Block", {{"Device", "/dev/sda"}, {"Drive", drv + "data"}, {"Size", 2'000'000'000'000LL}, {"HintSystem", true}}},
+                               {"PartitionTable", {{"Type", "gpt"}}}};
+        objects[at + "sda1"] = {{"Block", {{"Device", "/dev/sda1"}, {"Drive", drv + "data"}, {"Size", 500'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}, {"Configuration", QStringList{"/mnt/archive"}}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "sda2"] = {{"Block", {{"Device", "/dev/sda2"}, {"Drive", drv + "data"}, {"Size", 500'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "sda3"] = {{"Block", {{"Device", "/dev/sda3"}, {"Drive", drv + "data"}, {"Size", 500'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "RECOVERY"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sda"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "sda4"] = {{"Block", {{"Device", "/dev/sda4"}, {"Drive", drv + "data"}, {"Size", 500'000'000'000LL}, {"IdUsage", "raid"}, {"IdType", "LVM2_member"}}},
+                                {"Partition", {{"Table", at + "sda"}}}};
+        objects[drv + "data"] = {{"Drive", {{"Id", "SAMSUNG-DATA"}, {"Model", "Samsung 870 EVO"}}}};
+
+        // 3. Removable USB stick: hybrid whole-disk PartitionTable+Filesystem ignored,
+        //    mounted "Photos", and one unlabeled unmounted partition named after the drive.
+        objects[at + "sdb"] = {{"Block", {{"Device", "/dev/sdb"}, {"Drive", drv + "usb"}, {"Size", 64'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "ISO"}}},
+                               {"PartitionTable", {{"Type", "gpt"}}},
+                               {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "sdb1"] = {{"Block", {{"Device", "/dev/sdb1"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Photos"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList{"/run/media/me/Photos"}}}}};
+        objects[at + "sdb2"] = {{"Block", {{"Device", "/dev/sdb2"}, {"Drive", drv + "usb"}, {"Size", 32'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdType", "ext4"}}},
+                                {"Partition", {{"Table", at + "sdb"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "usb"] = {{"Drive", {{"Id", "SANDISK-1"}, {"Vendor", "SanDisk"}, {"Model", "Ultra"}, {"Removable", true}, {"CanPowerOff", true}, {"ConnectionBus", "usb"}}}};
+
+        // 4. LUKS stick: locked Encrypted skipped; unlocked unmounted Vault listed;
+        //    unlocked unmounted partition with HintIgnore backing skipped.
+        objects[at + "sdc"] = {{"Block", {{"Device", "/dev/sdc"}, {"Drive", drv + "luks"}, {"Size", 64'000'000'000LL}}}};
+        objects[at + "sdc1"] = {{"Block", {{"Device", "/dev/sdc1"}, {"Drive", drv + "luks"}, {"Size", 16'000'000'000LL}, {"IdUsage", "crypto"}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "sdc2"] = {{"Block", {{"Device", "/dev/sdc2"}, {"Drive", drv + "luks"}, {"Size", 32'000'000'000LL}, {"IdUsage", "crypto"}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d2"] = {{"Block", {{"Device", "/dev/dm-2"}, {"Drive", "/"}, {"Size", 31'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Vault"}, {"CryptoBackingDevice", at + "sdc2"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[at + "sdc3"] = {{"Block", {{"Device", "/dev/sdc3"}, {"Drive", drv + "luks"}, {"Size", 1'000'000'000LL}, {"IdUsage", "crypto"}, {"HintIgnore", true}}},
+                                {"Partition", {{"Table", at + "sdc"}}},
+                                {"Encrypted", {}}};
+        objects[at + "dm_2d3"] = {{"Block", {{"Device", "/dev/dm-3"}, {"Drive", "/"}, {"Size", 900'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "SecretIgnored"}, {"CryptoBackingDevice", at + "sdc3"}}},
+                                  {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "luks"] = {{"Drive", {{"Id", "KINGSTON-1"}, {"Model", "Kingston"}, {"Removable", true}, {"CanPowerOff", true}}}};
+
+        // 5. Ignored whole disk and empty reader (Size=0) are excluded.
+        objects[at + "sdd"] = {{"Block", {{"Device", "/dev/sdd"}, {"Drive", drv + "ignored"}, {"Size", 16'000'000'000LL}, {"HintIgnore", true}}}};
+        objects[at + "sdd1"] = {{"Block", {{"Device", "/dev/sdd1"}, {"Drive", drv + "ignored"}, {"Size", 15'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Hidden"}}},
+                                {"Partition", {{"Table", at + "sdd"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "ignored"] = {{"Drive", {{"Id", "IGNORED-1"}, {"Model", "Hidden"}}}};
+        objects[at + "sde"] = {{"Block", {{"Device", "/dev/sde"}, {"Drive", drv + "empty"}, {"Size", 0LL}, {"IdUsage", "filesystem"}}},
+                               {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "empty"] = {{"Drive", {{"Id", "EMPTY-1"}, {"Model", "Reader"}}}};
+
+        // 6. Race deduplication: UDisks reports MountPoints empty while QStorageInfo
+        //    already sees /dev/sdf1 mounted -> must appear only once as mounted.
+        objects[at + "sdf"] = {{"Block", {{"Device", "/dev/sdf"}, {"Drive", drv + "race"}, {"Size", 16'000'000'000LL}}}};
+        objects[at + "sdf1"] = {{"Block", {{"Device", "/dev/sdf1"}, {"Drive", drv + "race"}, {"Size", 15'000'000'000LL}, {"IdUsage", "filesystem"}, {"IdLabel", "Transition"}}},
+                                {"Partition", {{"Table", at + "sdf"}}},
+                                {"Filesystem", {{"MountPoints", QStringList()}}}};
+        objects[drv + "race"] = {{"Drive", {{"Id", "RACE-1"}, {"Model", "Race Stick"}, {"Removable", true}}}};
+
+        const QList<Disk> disks = Disks::parse(objects);
+        const QList<Places::Mount> mounted{
+            {"/", "/dev/dm-0", "ext4", ""},
+            {"/boot", "/dev/nvme0n1p1", "vfat", "EFI"},
+            {"/run/media/me/LinuxD", "/dev/nvme0n1p4", "ext4", "LinuxD"},
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/Transition", "/dev/sdf1", "ext4", "Transition"},
+        };
+
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks(disks, mounted, "/dev/dm-0"));
+        QCOMPARE(rows.size(), 8);
+
+        // Mounted rows first: LinuxD (unmount only on system NVMe), Photos (eject), Transition (extra mounted).
+        QCOMPARE(rows.at(0).toMap().value("name").toString(), QString("LinuxD"));
+        QCOMPARE(rows.at(0).toMap().value("path").toString(), QString("/run/media/me/LinuxD"));
+        QCOMPARE(rows.at(0).toMap().value("release").toString(), QString("unmount"));
+        QVERIFY(!rows.at(0).toMap().contains("volume"));
+
+        QCOMPARE(rows.at(1).toMap().value("name").toString(), QString("Photos"));
+        QCOMPARE(rows.at(1).toMap().value("release").toString(), QString("eject"));
+        QVERIFY(!rows.at(1).toMap().contains("volume"));
+
+        QCOMPARE(rows.at(2).toMap().value("name").toString(), QString("Transition"));
+        QCOMPARE(rows.at(2).toMap().value("path").toString(), QString("/run/media/me/Transition"));
+
+        // Unmounted rows follow: Windows (on system NVMe), sda1, sda2, SanDisk Ultra (sdb2), Vault (dm-2).
+        auto expectUnmounted = [&](int idx, const QString &name, const QString &volume) {
+            const QVariantMap row = rows.at(idx).toMap();
+            QCOMPARE(row.value("name").toString(), name);
+            QCOMPARE(row.value("path").toString(), QString());
+            QCOMPARE(row.value("release").toString(), QString());
+            QCOMPARE(row.value("free").toLongLong(), -1);
+            QCOMPARE(row.value("volume").toString(), volume);
+            QVERIFY(!row.value("identity").toString().isEmpty());
+        };
+        expectUnmounted(3, "Windows", at + "nvme0n1p3");
+        expectUnmounted(4, "sda1", at + "sda1");
+        expectUnmounted(5, "sda2", at + "sda2");
+        expectUnmounted(6, "SanDisk Ultra", at + "sdb2");
+        expectUnmounted(7, "Vault", at + "dm_2d2");
+
+        // physicalDrives also puts mounted rows before unmounted regardless of input order
+        // and filters loop, zram, usb bus nodes, and duplicates.
+        Places::Mount unmountedDup{"", "/dev/sdb1", "exfat", "Photos"};
+        unmountedDup.filesystem = at + "sdb1";
+        Places::Mount unmountedBackup{"", "/dev/sda1", "ext4", "Backup"};
+        unmountedBackup.filesystem = at + "sda1";
+        Places::Mount unmountedLoop{"", "/dev/loop3", "squashfs", "Snap"};
+        unmountedLoop.filesystem = at + "loop3";
+        Places::Mount unmountedZram{"", "/dev/zram0", "ext4", "Swap"};
+        unmountedZram.filesystem = at + "zram0";
+        Places::Mount unmountedBus{"", "/dev/bus/usb/001/002", "", "Phone"};
+        unmountedBus.filesystem = at + "usb1";
+        Places::Mount mountedPhotos{"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"};
+        mountedPhotos.canEject = true;
+        const QVariantList ordered = Places::physicalDrives(
+            {unmountedDup, unmountedBackup, unmountedBackup, unmountedLoop, unmountedZram, unmountedBus, mountedPhotos});
+        QCOMPARE(ordered.size(), 2);
+        QCOMPARE(ordered.at(0).toMap().value("name").toString(), QString("Photos"));
+        QCOMPARE(ordered.at(0).toMap().value("path").toString(), QString("/run/media/me/Photos"));
+        QCOMPARE(ordered.at(1).toMap().value("name").toString(), QString("Backup"));
+        QCOMPARE(ordered.at(1).toMap().value("volume").toString(), at + "sda1");
+    }
+
+    void disksDecodeUdisksFstabConfigurationOverDBus()
+    {
+        // Round-trip real UDisks2 GetManagedObjects D-Bus wire types
+        // (a{oa{sa{sv}}}, QDBusObjectPath, NUL-terminated ay, aay MountPoints,
+        // and a(sa{sv}) Block.Configuration with fstab/crypttab entries) over a
+        // real peer-to-peer D-Bus connection and verify fstab system mounts
+        // (like noauto /boot) are decoded and hidden when unmounted while
+        // non-system and mounted partitions stay visible.
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+        const QString drv = "/org/freedesktop/UDisks2/drives/";
+        const QString blockIface = "org.freedesktop.UDisks2.Block";
+        const QString partIface = "org.freedesktop.UDisks2.Partition";
+        const QString fsIface = "org.freedesktop.UDisks2.Filesystem";
+        const QString driveIface = "org.freedesktop.UDisks2.Drive";
+
+        auto nul = [](const char *s) { return QByteArray(s, qstrlen(s) + 1); };
+        auto fstabEntry = [&](const char *dir) {
+            return UDisksConfigItem{"fstab", {{"dir", nul(dir)}, {"opts", nul("noauto")}}};
+        };
+
+        UDisksManagedObjects wire;
+        wire[QDBusObjectPath(drv + "nvme")] = {
+            {driveIface, {{"Id", "NVME-WIRE"}, {"Model", "Wire NVMe"}}},
+        };
+        wire[QDBusObjectPath(at + "nvme0n1")] = {
+            {blockIface, {{"Device", nul("/dev/nvme0n1")},
+                          {"Drive", QVariant::fromValue(QDBusObjectPath(drv + "nvme"))},
+                          {"Size", 1'000'000'000'000LL},
+                          {"HintSystem", true}}},
+            {"org.freedesktop.UDisks2.PartitionTable", {{"Type", "gpt"}}},
+        };
+        // Unmounted noauto /boot with HintIgnore=false: decoded from a(sa{sv}) and hidden.
+        wire[QDBusObjectPath(at + "nvme0n1p1")] = {
+            {blockIface, {{"Device", nul("/dev/nvme0n1p1")},
+                          {"Drive", QVariant::fromValue(QDBusObjectPath(drv + "nvme"))},
+                          {"Size", 1'000'000'000LL},
+                          {"IdUsage", "filesystem"},
+                          {"IdLabel", "BootNoAuto"},
+                          {"HintIgnore", false},
+                          {"Configuration", QVariant::fromValue(UDisksConfiguration{fstabEntry("/boot")})}}},
+            {partIface, {{"Table", QVariant::fromValue(QDBusObjectPath(at + "nvme0n1"))}}},
+            {fsIface, {{"MountPoints", QVariant::fromValue(QByteArrayList{})}}},
+        };
+        // Unmounted non-system /mnt/data plus a non-fstab crypttab entry: kept and visible.
+        wire[QDBusObjectPath(at + "nvme0n1p2")] = {
+            {blockIface, {{"Device", nul("/dev/nvme0n1p2")},
+                          {"Drive", QVariant::fromValue(QDBusObjectPath(drv + "nvme"))},
+                          {"Size", 200'000'000'000LL},
+                          {"IdUsage", "filesystem"},
+                          {"IdLabel", "Data"},
+                          {"HintIgnore", false},
+                          {"Configuration", QVariant::fromValue(UDisksConfiguration{
+                              {"crypttab", {{"name", nul("ignored")}}},
+                              fstabEntry("/mnt/data"),
+                          })}}},
+            {partIface, {{"Table", QVariant::fromValue(QDBusObjectPath(at + "nvme0n1"))}}},
+            {fsIface, {{"MountPoints", QVariant::fromValue(QByteArrayList{})}}},
+        };
+        // Mounted at /run/media/me/Archive even though fstab mentions /home/archive: stays visible.
+        wire[QDBusObjectPath(at + "nvme0n1p3")] = {
+            {blockIface, {{"Device", nul("/dev/nvme0n1p3")},
+                          {"Drive", QVariant::fromValue(QDBusObjectPath(drv + "nvme"))},
+                          {"Size", 200'000'000'000LL},
+                          {"IdUsage", "filesystem"},
+                          {"IdLabel", "Archive"},
+                          {"HintIgnore", false},
+                          {"Configuration", QVariant::fromValue(UDisksConfiguration{fstabEntry("/home/archive")})}}},
+            {partIface, {{"Table", QVariant::fromValue(QDBusObjectPath(at + "nvme0n1"))}}},
+            {fsIface, {{"MountPoints", QVariant::fromValue(QByteArrayList{nul("/run/media/me/Archive")})}}},
+        };
+
+        const Disks::Objects decoded = decodeManagedObjectsOverDBus(wire);
+        QCOMPARE(decoded.value(at + "nvme0n1p1").value("Block").value("Configuration").toStringList(),
+                 QStringList{"/boot"});
+        QCOMPARE(decoded.value(at + "nvme0n1p2").value("Block").value("Configuration").toStringList(),
+                 QStringList{"/mnt/data"});
+        QCOMPARE(decoded.value(at + "nvme0n1p3").value("Block").value("Configuration").toStringList(),
+                 QStringList{"/home/archive"});
+        QCOMPARE(decoded.value(at + "nvme0n1p3").value("Filesystem").value("MountPoints").toStringList(),
+                 QStringList{"/run/media/me/Archive"});
+
+        const QList<Disk> disks = Disks::parse(decoded);
+        QCOMPARE(disks.size(), 1);
+        const QList<Places::Mount> mounted{
+            {"/run/media/me/Archive", "/dev/nvme0n1p3", "ext4", "Archive"},
+        };
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks(disks, mounted));
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows.at(0).toMap().value("name").toString(), QString("Archive"));
+        QCOMPARE(rows.at(0).toMap().value("path").toString(), QString("/run/media/me/Archive"));
+        QCOMPARE(rows.at(1).toMap().value("name").toString(), QString("Data"));
+        QCOMPARE(rows.at(1).toMap().value("path").toString(), QString());
+        QCOMPARE(rows.at(1).toMap().value("volume").toString(), at + "nvme0n1p2");
+    }
+
+    void placesMountThroughUDisks()
+    {
+        QTemporaryDir home;
+        const QString at = "/org/freedesktop/UDisks2/block_devices/";
+
+        Disk stick = sanDisk();
+        stick.mounts = {"/run/media/me/Photos"};
+        stick.filesystems = {at + "sdb1"};
+        stick.volumes = {
+            {at + "sdb1", "/dev/sdb1", "exfat", "Photos", "u1", {"/run/media/me/Photos"}, false},
+            {at + "sdb2", "/dev/sdb2", "ext4", "Backup", "u2", {}, false},
+        };
+
+        // Dual-boot system NVMe with an unmounted Windows partition and mounted root.
+        Disk sysDisk;
+        sysDisk.block = at + "nvme0n1";
+        sysDisk.drive = "/org/freedesktop/UDisks2/drives/sys";
+        sysDisk.device = "/dev/nvme0n1";
+        sysDisk.identity = at + "nvme0n1 NVME-SYS";
+        sysDisk.hintSystem = true;
+        sysDisk.mounts = {"/", "/run/media/me/LinuxD"};
+        sysDisk.filesystems = {at + "nvme0n1p2", at + "nvme0n1p4"};
+        sysDisk.volumes = {
+            {at + "nvme0n1p2", "/dev/nvme0n1p2", "ext4", "", "r1", {"/"}, false},
+            {at + "nvme0n1p3", "/dev/nvme0n1p3", "ntfs", "Windows", "w1", {}, false},
+            {at + "nvme0n1p4", "/dev/nvme0n1p4", "ext4", "LinuxD", "l1", {"/run/media/me/LinuxD"}, false},
+        };
+
+        auto fake = fakeDisks({stick, sysDisk});
+        fake->mountPoints[at + "sdb2"] = "/run/media/me/Backup";
+        fake->mountPoints[at + "nvme0n1p3"] = "/run/media/me/Windows";
+
+        Places places(home.path());
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+
+        const QList<Places::Mount> mounted{
+            {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
+            {"/run/media/me/LinuxD", "/dev/nvme0n1p4", "ext4", "LinuxD"},
+        };
+        const QVariantList rows = Places::physicalDrives(Places::mountsForDisks({stick, sysDisk}, mounted));
+        places.m_devices = rows;
+
+        QSignalSpy mountedSpy(&places, &Places::mounted);
+        QSignalSpy failedSpy(&places, &Places::failed);
+        QSignalSpy mountingSpy(&places, &Places::mountingChanged);
+
+        // 1. Mounts an unmounted partition, deduplicates repeat clicks while in flight,
+        //    blocks sibling eject while mounting, and emits mountingChanged + mounted(vol, root, id, key).
+        auto inMount = std::make_shared<std::atomic<bool>>(false);
+        auto proceed = std::make_shared<std::atomic<bool>>(false);
+        auto workerDone = std::make_shared<std::atomic<bool>>(true);
+        const auto releaseWorker = qScopeGuard([&] {
+            *proceed = true;
+            QElapsedTimer timer;
+            timer.start();
+            while (!*workerDone && timer.elapsed() < 2000)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        fake->during = [inMount, proceed, workerDone](const QString &method) {
+            if (method == "mount" && !inMount->exchange(true)) {
+                *workerDone = false;
+                QElapsedTimer timer;
+                timer.start();
+                while (!*proceed && timer.elapsed() < 2000)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                *workerDone = true;
+            }
+        };
+        const QString sdb2Key = "\nu2";
+        places.mount(at + "sdb2", stick.identity, sdb2Key);
+        QTRY_VERIFY(*inMount);
+        QCOMPARE(places.mounting(),
+                 (QVariantMap{{at + "sdb2", QVariantMap{{"identity", stick.identity}, {"volumeKey", sdb2Key}}}}));
+        QVERIFY(mountingSpy.count() >= 1);
+        // Repeat mount click for the same identity+volumeKey and whole-disk eject while mount is in flight are ignored.
+        places.mount(at + "sdb2", stick.identity, sdb2Key);
+        places.eject("/run/media/me/Photos", stick.identity);
+        // Stale identity or mismatched volumeKey against an in-flight mount at the same object path
+        // resolves empty immediately instead of joining the active mount.
+        places.mount(at + "sdb2", "stale-identity", sdb2Key);
+        QCOMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QCOMPARE(mountedSpy.at(0).at(2).toString(), QString("stale-identity"));
+        places.mount(at + "sdb2", stick.identity, at + "other-luks\nu9");
+        QCOMPARE(mountedSpy.count(), 2);
+        QCOMPARE(mountedSpy.at(1).at(1).toString(), QString());
+        QCOMPARE(mountedSpy.at(1).at(3).toString(), at + "other-luks\nu9");
+        // Exclusive disk write (format) on the same disk is serialized against the in-flight mount.
+        std::atomic<bool> cancelled = false;
+        const Disks::WorkResult blockedFormat = fake->formatDisk(stick, "exfat", "Photos", cancelled);
+        QCOMPARE(blockedFormat.error, QString("Something is still using it."));
+        *proceed = true;
+        QTRY_COMPARE(mountedSpy.count(), 3);
+        QCOMPARE(mountedSpy.at(2).at(0).toString(), at + "sdb2");
+        QCOMPARE(mountedSpy.at(2).at(1).toString(), QString("/run/media/me/Backup"));
+        QCOMPARE(mountedSpy.at(2).at(2).toString(), stick.identity);
+        QCOMPARE(mountedSpy.at(2).at(3).toString(), sdb2Key);
+        QVERIFY(places.mounting().isEmpty());
+        QCOMPARE(failedSpy.count(), 0);
+        QCOMPARE(fake->calls, QStringList{"mount " + at + "sdb2"});
+
+        // 1b. Sidebar mount refuses while an exclusive write hold (format/burn) is active on the
+        //     same physical disk, even if the disk's partition-UUID identity changed mid-format.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        mountedSpy.clear();
+        failedSpy.clear();
+        {
+            const Disks::Hold writeHold = Disks::acquire(Disks::activityKey(stick), Disks::Activity::Write);
+            QVERIFY(bool(writeHold));
+            // Simulate a refreshed row whose identity changed when another partition was wiped.
+            Disk reformatted = stick;
+            reformatted.identity = stick.block + " changed-partition-uuid";
+            places.m_devices = Places::physicalDrives(Places::mountsForDisks({reformatted}, mounted));
+            places.mount(at + "sdb2", reformatted.identity, sdb2Key);
+            QCOMPARE(mountedSpy.count(), 1);
+            QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+            QCOMPARE(failedSpy.count(), 1);
+            QCOMPARE(failedSpy.at(0).at(0).toString(), QString("Couldn't mount Backup: Something is still using it."));
+            QVERIFY(fake->calls.isEmpty());
+        }
+
+        // 1bb. formatDisk refreshes mount state and eligibility after acquiring its write hold:
+        //      a newly mounted data partition is unmounted before wiping, while a disk that
+        //      gained a system mount is refused without unmounting anything.
+        {
+            Disk staleSnapshot = stick;
+            Disk freshlyMounted = stick;
+            freshlyMounted.mounts << "/run/media/me/Backup";
+            freshlyMounted.filesystems << at + "sdb2";
+            freshlyMounted.volumes[1].mounts = {"/run/media/me/Backup"};
+            fake->disks = {freshlyMounted, sysDisk};
+            fake->calls.clear();
+            const Disks::WorkResult formatted = fake->formatDisk(staleSnapshot, "exfat", "Photos", cancelled);
+            QVERIFY(formatted.completed);
+            QVERIFY(formatted.error.isEmpty());
+            QVERIFY(fake->calls.contains("unmount " + at + "sdb1"));
+            QVERIFY(fake->calls.contains("unmount " + at + "sdb2"));
+
+            Disk gainedSystem = stick;
+            gainedSystem.mounts << "/boot";
+            gainedSystem.filesystems << at + "sdb2";
+            fake->disks = {gainedSystem, sysDisk};
+            fake->calls.clear();
+            const Disks::WorkResult refusedSystem = fake->formatDisk(staleSnapshot, "exfat", "Photos", cancelled);
+            QVERIFY(!refusedSystem.completed);
+            QCOMPARE(refusedSystem.error, QString("The drive was changed or removed."));
+            QVERIFY(fake->calls.isEmpty());
+
+            fake->disks = {stick, sysDisk};
+        }
+
+        // 1c. If the drive mounted (e.g. via automounter) and refreshed before choosing Mount
+        //     from an open DriveMenu, resolve the mounted row for the same identity+volumeKey,
+        //     but never open a replacement disk or reused dm-N LUKS volume.
+        fake->calls.clear();
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.m_devices = {QVariantMap{{"name", "Backup"}, {"path", "/run/media/me/Backup"},
+                                        {"icon", "drive"}, {"release", "eject"}, {"free", qint64(1024)},
+                                        {"identity", stick.identity}, {"disk", Disks::activityKey(stick)},
+                                        {"filesystem", at + "sdb2"}, {"volumeKey", sdb2Key}}};
+        places.mount(at + "sdb2", stick.identity, sdb2Key);
+        QCOMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString("/run/media/me/Backup"));
+        QCOMPARE(mountedSpy.at(0).at(2).toString(), stick.identity);
+        QCOMPARE(failedSpy.count(), 0);
+        QVERIFY(fake->calls.isEmpty());
+
+        mountedSpy.clear();
+        places.mount(at + "sdb2", "old-stick-identity", sdb2Key);
+        QCOMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QCOMPARE(mountedSpy.at(0).at(2).toString(), QString("old-stick-identity"));
+        QCOMPARE(failedSpy.count(), 0);
+        QVERIFY(fake->calls.isEmpty());
+
+        // 1d. Reused dm-N on the same disk (one LUKS partition locked, another unlocked at dm-2
+        //     with unchanged Disk::identity): stale volumeKey refuses to mount the wrong volume.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        Disk luksStick = stick;
+        luksStick.volumes = {
+            {at + "dm_2d2", "/dev/dm-2", "ext4", "VaultA", "uuid-a", {}, false, at + "sdb1"},
+        };
+        places.m_devices = Places::physicalDrives(Places::mountsForDisks({luksStick}, {}));
+        Disk swappedLuks = luksStick;
+        swappedLuks.volumes = {
+            {at + "dm_2d2", "/dev/dm-2", "ext4", "VaultB", "uuid-b", {}, false, at + "sdb2"},
+        };
+        fake->disks = {swappedLuks, sysDisk};
+        fake->calls.clear();
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "dm_2d2", luksStick.identity, at + "sdb1\nuuid-a");
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QCOMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.at(0).at(0).toString(), QString("Couldn't mount VaultA: The drive was changed or removed."));
+        QVERIFY(fake->calls.isEmpty());
+        fake->disks = {stick, sysDisk};
+
+        // 2. Stale identity mismatch does nothing and resolves mounted(vol, "").
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        fake->during = nullptr;
+        mountedSpy.clear();
+        places.mount(at + "sdb2", "stale-identity");
+        QCOMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QVERIFY(fake->calls.isEmpty());
+
+        // 3. Missing row reports "%1 is no longer there." and emits mounted(vol, "").
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "sdz9", stick.identity);
+        QCOMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.at(0).at(0).toString(), QString("sdz9 is no longer there."));
+        QCOMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+
+        // 4. Already-mounted volume returns its shortest mount path directly without calling mount().
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        Disk alreadyMounted = stick;
+        alreadyMounted.volumes[1].mounts = {"/run/media/me/Backup/sub", "/run/media/me/Backup"};
+        fake->disks = {alreadyMounted, sysDisk};
+        fake->calls.clear();
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "sdb2", stick.identity);
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString("/run/media/me/Backup"));
+        QCOMPARE(failedSpy.count(), 0);
+        QVERIFY(fake->calls.isEmpty());
+
+        // 5. Fallback mount point lookup when disks->mount() succeeds without filling mountPoint
+        //    (e.g. AlreadyMounted race).
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->disks = {stick, sysDisk};
+        fake->mountPoints.remove(at + "sdb2");
+        fake->during = [&](const QString &method) {
+            if (method == "mount")
+                fake->disks[0].volumes[1].mounts = {"/run/media/me/Fallback"};
+        };
+        fake->calls.clear();
+        mountedSpy.clear();
+        places.mount(at + "sdb2", stick.identity);
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString("/run/media/me/Fallback"));
+        QCOMPARE(failedSpy.count(), 0);
+
+        // 6. Refused mount emits failed("Couldn't mount Backup: ...") and mounted(vol, "").
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->disks = {stick, sysDisk};
+        fake->during = nullptr;
+        fake->refuse["mount"] = "Permission was refused.";
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "sdb2", stick.identity);
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QCOMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.at(0).at(0).toString(), QString("Couldn't mount Backup: Permission was refused."));
+
+        // 7. Swapped disk before mount starts reports "The drive was changed or removed."
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->refuse.clear();
+        fake->disks = {otherStick(), sysDisk};
+        fake->calls.clear();
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "sdb2", stick.identity);
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString());
+        QCOMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.at(0).at(0).toString(), QString("Couldn't mount Backup: The drive was changed or removed."));
+        QVERIFY(fake->calls.isEmpty());
+
+        // 8. Dual-boot partition on the system NVMe mounts AND unmounts cleanly without
+        //    touching the system partition.
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->disks = {stick, sysDisk};
+        fake->mountPoints[at + "nvme0n1p3"] = "/run/media/me/Windows";
+        fake->calls.clear();
+        mountedSpy.clear();
+        failedSpy.clear();
+        places.mount(at + "nvme0n1p3", sysDisk.identity);
+        QTRY_COMPARE(mountedSpy.count(), 1);
+        QCOMPARE(mountedSpy.at(0).at(1).toString(), QString("/run/media/me/Windows"));
+        QCOMPARE(failedSpy.count(), 0);
+        QCOMPARE(fake->calls, QStringList{"mount " + at + "nvme0n1p3"});
+
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        fake->calls.clear();
+        places.eject("/run/media/me/LinuxD", sysDisk.identity);
+        QTRY_VERIFY(places.m_releasingRoots.isEmpty());
+        QCOMPARE(failedSpy.count(), 0);
+        QCOMPARE(fake->calls, QStringList{"unmount " + at + "nvme0n1p4"});
+    }
+
+    void sidebarUnmountedDriveMountingAndMenu()
+    {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath("theme"));
+        Translator translator(dir.filePath("language"), dir.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                width: 600; height: 480; visible: true
+                property var mountCalls: []
+                property var mountIdentities: []
+                property var driveAtCalls: []
+                property QtObject fileOps: QtObject {
+                    function driveAt(p) {
+                        win.driveAtCalls = win.driveAtCalls.concat([p])
+                        return { id: "disk-1" }
+                    }
+                    function canDrop() { return false }
+                    function localPaths() { return [] }
+                }
+                property QtObject places: QtObject {
+                    signal failed(string message)
+                    signal mounted(string volume, string root, string identity, string volumeKey)
+                    property var mounting: ({})
+                    property string home: "/tmp/home"
+                    property var places: [
+                        { name: "Documents", path: "/tmp/home/Documents", icon: "folder" }
+                    ]
+                    property var pinned: []
+                    property var views: []
+                    property var devices: [
+                        { name: "USB Drive", path: "/run/media/me/USB", icon: "drive", release: "eject", free: 2 * 1024 * 1024 * 1024, identity: "usb-1" },
+                        { name: "Backup", path: "", icon: "drive", release: "", free: -1, identity: "disk-1", volume: "/org/freedesktop/UDisks2/block_devices/sda1" }
+                    ]
+                    function mount(volume, identity, volumeKey) {
+                        win.mountCalls = win.mountCalls.concat([volume])
+                        win.mountIdentities = win.mountIdentities.concat([identity || ""])
+                    }
+                    function eject(path, identity) {}
+                    function unpin(path) {}
+                    function hideFromHome(path) {}
+                }
+                property QtObject plugins: QtObject {
+                    property var sections: []
+                    property var marks: ({})
+                }
+                Component {
+                    id: paneFactory
+                    QtObject {
+                        id: p
+                        property var started: []
+                        property var navigated: []
+                        property string currentPath: "/etc"
+                        property var paneFileOps: win.fileOps
+                        property string viewMode: "list"
+                        property var currentSort: ({ glyph: "sort-name", tip: "Sorted by name" })
+                        property var sortOrders: []
+                        property QtObject paneBackend: QtObject {
+                            property string path: p.currentPath
+                            function navigate(to) {
+                                p.currentPath = to
+                                p.navigated = p.navigated.concat([to])
+                            }
+                            function showMessage(m) {}
+                        }
+                        function startAt(to) { p.started = p.started.concat([to]) }
+                        function focusView() {}
+                    }
+                }
+                property var leftPane: paneFactory.createObject(win)
+                property var rightPane: paneFactory.createObject(win)
+                property var backend: leftPane.paneBackend
+                Sidebar {
+                    id: sidebar
+                    objectName: "sidebar"
+                    width: 220; height: parent.height
+                    pane: win.leftPane
+                }
+                function makeEphemeralPane() { return paneFactory.createObject(win) }
+                function pendingVolumes() { return sidebar.pendingMounts.map(m => m.volume) }
+                function driveMenuLoader() {
+                    return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith("DriveMenu.qml"))
+                }
+                function rowNamed(label) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === label && item.clicked)
+                            return item
+                        for (let i = 0; i < item.children.length; ++i)
+                            stack.push(item.children[i])
+                    }
+                    return null
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarUnmountedDriveTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY(root);
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+        auto *places = root->property("places").value<QObject *>();
+        auto *leftPane = root->property("leftPane").value<QObject *>();
+        auto *rightPane = root->property("rightPane").value<QObject *>();
+        QVERIFY(sidebar && places && leftPane && rightPane);
+
+        const QString vol1 = "/org/freedesktop/UDisks2/block_devices/sda1";
+        const QString vol2 = "/org/freedesktop/UDisks2/block_devices/sdb1";
+        const QVariantMap unmountedDrive{
+            {"name", "Backup"}, {"path", ""}, {"icon", "drive"}, {"release", ""}, {"free", -1}, {"identity", "disk-1"}, {"volume", vol1}
+        };
+        const QVariantMap secondUnmountedDrive{
+            {"name", "Archive"}, {"path", ""}, {"icon", "drive"}, {"release", ""}, {"free", -1}, {"identity", "disk-2"}, {"volume", vol2}
+        };
+        auto pendingVolumes = [&]() -> QStringList {
+            QVariant out;
+            QMetaObject::invokeMethod(root.get(), "pendingVolumes", Q_RETURN_ARG(QVariant, out));
+            return out.toStringList();
+        };
+
+        // 1. Delayed mounted() navigates the requesting pane after sidebar.pane switches in split view,
+        //    even if the other pane navigates from the sidebar while the mount is in flight.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(root->property("mountCalls").toStringList(), QStringList({vol1}));
+        QCOMPARE(root->property("mountIdentities").toStringList(), QStringList({"disk-1"}));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        sidebar->setProperty("pane", QVariant::fromValue(rightPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        // A completion for a replacement disk at the same object path must not open in the old pane.
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/WrongStick"),
+                                          Q_ARG(QString, "disk-replacement"), Q_ARG(QString, "")));
+        QVERIFY(leftPane->property("navigated").toStringList().isEmpty());
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/Backup"),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QCOMPARE(leftPane->property("started").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(rightPane->property("started").toStringList(), QStringList({"/tmp/home/Documents"}));
+        QCOMPARE(rightPane->property("navigated").toStringList(), QStringList({"/tmp/home/Documents"}));
+        QVERIFY(pendingVolumes().isEmpty());
+
+        // 1b. Concurrent mounts in two split panes stay independent and each opens in its own pane.
+        sidebar->setProperty("pane", QVariant::fromValue(leftPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        sidebar->setProperty("pane", QVariant::fromValue(rightPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, secondUnmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({vol1, vol2}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol2), Q_ARG(QString, "/run/media/me/Archive"),
+                                          Q_ARG(QString, "disk-2"), Q_ARG(QString, "")));
+        QCOMPARE(rightPane->property("navigated").toStringList(),
+                 QStringList({"/tmp/home/Documents", "/run/media/me/Archive"}));
+        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/BackupA"),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA"}));
+        QVERIFY(pendingVolumes().isEmpty());
+
+        // 2. Delayed mounted() does NOT hijack surviving pane when requesting pane is destroyed.
+        QVariant ephemeralVar;
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "makeEphemeralPane", Q_RETURN_ARG(QVariant, ephemeralVar)));
+        QPointer<QObject> ephemeralPane = ephemeralVar.value<QObject *>();
+        QVERIFY(ephemeralPane);
+        sidebar->setProperty("pane", QVariant::fromValue(ephemeralPane.data()));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        sidebar->setProperty("pane", QVariant::fromValue(leftPane));
+        QPointer<QObject> ephemeralBackend = ephemeralPane->property("paneBackend").value<QObject *>();
+        QVERIFY(ephemeralBackend);
+        ephemeralPane->deleteLater();
+        QTRY_VERIFY(ephemeralPane.isNull());
+        QVERIFY(ephemeralBackend.isNull());
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/Backup2"),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA"}));
+        QVERIFY(pendingVolumes().isEmpty());
+
+        // 3. Navigating elsewhere (via Sidebar.go or directly on the pane's backend) or
+        //    empty-root mounted() cancels auto-open.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QVERIFY(pendingVolumes().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/Late"),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents"}));
+
+        auto *leftBackend = leftPane->property("paneBackend").value<QObject *>();
+        QVERIFY(leftBackend);
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        QVERIFY(QMetaObject::invokeMethod(leftBackend, "navigate", Q_ARG(QVariant, QString("/tmp/direct"))));
+        QVERIFY(pendingVolumes().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(leftBackend, "navigate", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, "/run/media/me/TooLate"),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QVERIFY(pendingVolumes().isEmpty());
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents",
+                              "/tmp/direct", "/tmp/home/Documents"}));
+
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({vol1}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, ""),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QVERIFY(pendingVolumes().isEmpty());
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents",
+                              "/tmp/direct", "/tmp/home/Documents"}));
+
+        // 4. focusSidebar() stays on index 0 when activePath is empty (e.g. viewing /etc),
+        //    rather than matching the unmounted drive's empty path.
+        leftPane->setProperty("currentPath", QString("/etc"));
+        QCOMPARE(sidebar->property("activePath").toString(), QString());
+        sidebar->setProperty("cursor", 2);
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+        QCOMPARE(sidebar->property("cursor").toInt(), 0);
+
+        // 4b. Unmounted drives render dimmed with no subtitle at rest, reveal a "mount"
+        //     IconButton in place of the drive icon when focused/hovered, and show a spinner
+        //     while mounting.
+        auto rowNamed = [&](const QString &label) -> QQuickItem * {
+            QVariant out;
+            QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, label));
+            return out.value<QQuickItem *>();
+        };
+        QQuickItem *mountedRow = rowNamed("USB Drive");
+        QQuickItem *unmountedRow = rowNamed("Backup");
+        QVERIFY(mountedRow && unmountedRow);
+        QCOMPARE(mountedRow->property("dimmed").toBool(), false);
+        QVERIFY(mountedRow->property("detail").toString().contains("free"));
+        QCOMPARE(unmountedRow->property("dimmed").toBool(), true);
+        QCOMPARE(unmountedRow->property("detail").toString(), QString());
+
+        auto labelColor = [](QQuickItem *row, const QString &text) -> QColor {
+            QQuickItem *label = findVisibleItem(row, [&](QQuickItem *it) {
+                return it->property("text").toString() == text && it->metaObject()->indexOfProperty("color") >= 0;
+            });
+            return label ? label->property("color").value<QColor>() : QColor();
+        };
+        auto glyphItem = [](QQuickItem *row) -> QQuickItem * {
+            return findVisibleItem(row, [](QQuickItem *it) {
+                return it->property("name").toString() == "drive";
+            });
+        };
+        auto actionButton = [](QQuickItem *row, const QString &glyphName) -> QQuickItem * {
+            for (QQuickItem *child : row->findChildren<QQuickItem *>())
+                if (child->property("glyph").toString() == glyphName)
+                    return child;
+            return nullptr;
+        };
+        QCOMPARE(labelColor(mountedRow, "USB Drive").rgba(), theme.foreground().rgba());
+        QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.secondaryForeground().rgba());
+        QQuickItem *mountedGlyph = glyphItem(mountedRow);
+        QQuickItem *unmountedGlyph = glyphItem(unmountedRow);
+        QVERIFY(mountedGlyph && unmountedGlyph);
+        QCOMPARE(mountedGlyph->opacity(), 1.0);
+        QCOMPARE(mountedGlyph->property("color").value<QColor>().rgba(), theme.foreground().rgba());
+        QVERIFY(unmountedGlyph->opacity() < 1.0);
+        QCOMPARE(unmountedGlyph->property("color").value<QColor>().rgba(), theme.secondaryForeground().rgba());
+
+        QQuickItem *mountButton = actionButton(unmountedRow, "mount");
+        QQuickItem *spinner = unmountedRow->findChild<QQuickItem *>("mountSpinner");
+        QVERIFY(mountButton && spinner);
+        QCOMPARE(mountButton->isVisible(), false);
+        QCOMPARE(spinner->isVisible(), false);
+        QCOMPARE(mountButton->property("text").toString(), QString("Mount"));
+
+        // Focusing the unmounted row lifts its label and swaps the drive glyph for the mount button.
+        sidebar->setProperty("cursor", sidebar->property("devicesAt").toInt() + 1);
+        QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.foreground().rgba());
+        QCOMPARE(mountButton->isVisible(), true);
+        QCOMPARE(spinner->isVisible(), false);
+        QCOMPARE(unmountedGlyph->opacity(), 0.0);
+
+        // Clicking the mount button invokes places.mount(volume, identity) and swaps the button for the spinner.
+        const int buttonMountsBefore = root->property("mountCalls").toStringList().size();
+        QVERIFY(QMetaObject::invokeMethod(mountButton, "clicked"));
+        QCOMPARE(root->property("mountCalls").toStringList().size(), buttonMountsBefore + 1);
+        QCOMPARE(root->property("mountCalls").toStringList().last(), vol1);
+        QCOMPARE(root->property("mountIdentities").toStringList().last(), QString("disk-1"));
+        QCOMPARE(spinner->isVisible(), true);
+        QCOMPARE(mountButton->isVisible(), false);
+        QCOMPARE(unmountedRow->property("dimmed").toBool(), false);
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, vol1), Q_ARG(QString, ""),
+                                          Q_ARG(QString, "disk-1"), Q_ARG(QString, "")));
+        QCOMPARE(spinner->isVisible(), false);
+        QCOMPARE(mountButton->isVisible(), true);
+
+        // 5. DriveMenu on an unmounted drive hides Eject/Unmount and Format and invokes places.mount(volume, identity).
+        QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+        QVariant loaderVar;
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "driveMenuLoader", Q_RETURN_ARG(QVariant, loaderVar)));
+        auto *driveLoader = loaderVar.value<QQuickItem *>();
+        QVERIFY(driveLoader);
+        QTRY_VERIFY(driveLoader->property("active").toBool());
+        QObject *driveMenu = driveLoader->property("item").value<QObject *>();
+        QVERIFY(driveMenu);
+        QTRY_VERIFY(driveMenu->property("visible").toBool());
+        QVERIFY(root->property("driveAtCalls").toStringList().isEmpty());
+
+        const int menuCount = driveMenu->property("count").toInt();
+        QCOMPARE(menuCount, 4);
+        auto menuItem = [&](int index) -> QQuickItem * {
+            QQuickItem *item = nullptr;
+            QMetaObject::invokeMethod(driveMenu, "itemAt", Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, index));
+            return item;
+        };
+        QQuickItem *mountItem = menuItem(0);
+        QQuickItem *releaseItem = menuItem(1);
+        QQuickItem *sepItem = menuItem(2);
+        QQuickItem *formatItem = menuItem(3);
+        QVERIFY(mountItem && releaseItem && sepItem && formatItem);
+        QCOMPARE(mountItem->property("text").toString(), QString("Mount"));
+        QCOMPARE(mountItem->property("shown").toBool(), true);
+        QCOMPARE(releaseItem->property("shown").toBool(), false);
+        QCOMPARE(sepItem->property("shown").toBool(), false);
+        QCOMPARE(formatItem->property("shown").toBool(), false);
+
+        const int mountsBefore = root->property("mountCalls").toStringList().size();
+        QVERIFY(QMetaObject::invokeMethod(mountItem, "triggered"));
+        QCOMPARE(root->property("mountCalls").toStringList().size(), mountsBefore + 1);
+        QCOMPARE(root->property("mountCalls").toStringList().last(), vol1);
+        QCOMPARE(root->property("mountIdentities").toStringList().last(), QString("disk-1"));
+        QVERIFY(QMetaObject::invokeMethod(driveMenu, "close"));
+        QTRY_VERIFY(!driveMenu->property("visible").toBool());
     }
 };
 

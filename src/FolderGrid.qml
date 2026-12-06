@@ -18,8 +18,8 @@ GridView {
     function menuAnchor() { return currentItem }
 
     // A page is the rows in sight, less one, a whole row at a time.
-    Selecting { id: selecting; view: grid; pageStep: Math.max(1, Math.floor(grid.height / grid.cellHeight) - 1) * Math.max(1, grid.columns) }
-    Keys.onPressed: (event) => selecting.page(event) || selecting.stepGrid(event)
+    Selecting { id: selecting; view: grid; grid: true; pageStep: Math.max(1, Math.floor(grid.height / grid.cellHeight) - 1) * Math.max(1, grid.columns) }
+    Keys.onPressed: (event) => selecting.handleKey(event)
 
     Band {
         view: grid
@@ -82,6 +82,7 @@ GridView {
         height: grid.cellHeight
         zoom: grid.tileZoom
         current: selected
+        cursor: GridView.isCurrentItem && !selected
         onClicked: (modifiers) => { selecting.click(index, modifiers); grid.forceActiveFocus() }
         onActivated: backend.open(path)
     }

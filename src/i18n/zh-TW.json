@@ -21,8 +21,6 @@
   "%1 has no record of where it came from.": "%1 沒有來源記錄。",
   "%1 is already under Home.": "%1 已在家目錄中。",
   "%1 is ejected and safe to remove.": "%1 已退出，可安全移除。",
-  "%1 is in use and can't be ejected.": "%1 正在使用中，無法退出。",
-  "%1 is in use and can't be unmounted.": "%1 正在使用中，無法卸載。",
   "%1 is no longer there.": "%1 已不存在於該處。",
   "%1 isn't a folder.": "%1 不是資料夾。",
   "%1 keeps at most %2 characters of a drive's name.": "%1 的磁碟機名稱上限為 %2 個字元。",
@@ -46,6 +44,7 @@
   "Add or remove one": "增選或取消選取一個",
   "Add the exported folder, as in nfs://%1/export.": "請新增匯出的資料夾，例如 nfs://%1/export。",
   "Archive": "封存",
+  "Back": "返回",
   "Back / ahead 5 seconds": "倒退 / 快進 5 秒",
   "Back / forward": "返回 / 前進",
   "Bigger, smaller or normal tiles and rows": "較大、較小或一般大小的磚塊與列",
@@ -70,9 +69,11 @@
   "Cancel": "取消",
   "Check the server": "檢查伺服器",
   "Choose": "選擇",
+  "Clear Recents": "清除最近項目",
+  "Clear queue": "清空佇列",
+  "Clear what waits behind it": "清除後面等待的項目",
   "Close": "關閉",
   "Close the right pane": "關閉右側窗格",
-  "Close the window": "關閉視窗",
   "Close this pane": "關閉此窗格",
   "Columns, list or grid": "直欄、清單或格狀檢視",
   "Compress": "壓縮",
@@ -87,12 +88,21 @@
   "Connecting to %1…": "正在連線至 %1…",
   "Copied %1, but couldn't remove the original.": "已複製 %1，但無法移除原始項目。",
   "Copy": "複製",
+  "Copy %1 to %2": "將 %1 複製到 %2",
+  "Copy %Ln items to %1": {
+    "other": "將 %Ln 個項目複製到 %1"
+  },
   "Copy Path": "複製路徑",
   "Copy the path as text": "將路徑複製為文字",
+  "Copy to %1": "複製到 %1",
   "Copy, cut, paste": "複製、剪下、貼上",
   "Copying %1: %2 of %3…": "正在複製 %1：%3 中的 %2…",
+  "Copying %1…": "正在複製 %1…",
   "Copying %L1 of %Ln items…": {
     "other": "正在複製 %Ln 個項目中的第 %L1 個…"
+  },
+  "Copying %Ln items: %1 of %2…": {
+    "other": "正在複製 %Ln 個項目：%1 / %2…"
   },
   "Copying %Ln items…": {
     "other": "正在複製 %Ln 個項目…"
@@ -101,6 +111,7 @@
   "Could not open file": "無法開啟檔案",
   "Couldn't burn %1 to %2": "無法將 %1 燒錄至 %2",
   "Couldn't burn %1 to %2. %3": "無法將 %1 燒錄至 %2。%3",
+  "Couldn't clear Recents.": "無法清除最近項目。",
   "Couldn't compress: %1": "無法壓縮：%1",
   "Couldn't connect to %1: %2": "無法連線至 %1：%2",
   "Couldn't copy %1.": "無法複製 %1。",
@@ -117,10 +128,12 @@
   "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.": "無法解壓縮 %1：已損毀，或不是 Folio 可讀取的封存檔。",
   "Couldn't extract %1: it's protected by a password.": "無法解壓縮 %1：受密碼保護。",
   "Couldn't format %1. %2": "無法格式化 %1。%2",
+  "Couldn't import pins to %1.": "無法將釘選匯入至 %1。",
   "Couldn't list this archive.": "無法列出此封存檔。",
   "Couldn't make %1 executable.": "無法將 %1 設為可執行。",
   "Couldn't make %1 not executable.": "無法取消 %1 的可執行狀態。",
   "Couldn't make %1 the default app for %2: %3": "無法將 %1 設為 %2 的預設應用程式：%3",
+  "Couldn't mount %1: %2": "無法掛載 %1：%2",
   "Couldn't move %1 to the trash to replace it: %2": "無法將 %1 移至垃圾桶以取代它：%2",
   "Couldn't move %1 to the trash: %2": "無法將 %1 移至垃圾桶：%2",
   "Couldn't move to the trash: %1": "無法移至垃圾桶：%1",
@@ -133,6 +146,7 @@
   "Couldn't remove %1.": "無法移除 %1。",
   "Couldn't rename %1.": "無法重新命名 %1。",
   "Couldn't save the hidden folders to %1.": "無法將隱藏資料夾儲存至 %1。",
+  "Couldn't save the pin order to %1.": "無法將釘選順序儲存至 %1。",
   "Couldn't save the pin to %1.": "無法將釘選儲存至 %1。",
   "Couldn't start a terminal: xdg-terminal-exec isn't installed.": "無法啟動終端機：未安裝 xdg-terminal-exec。",
   "Couldn't unmount %1: %2": "無法卸載 %1：%2",
@@ -199,6 +213,8 @@
   },
   "Folder · Empty": "資料夾 · 空",
   "Folders can't be made here.": "無法在此建立資料夾。",
+  "Folders first": "資料夾優先",
+  "Folders mixed in": "資料夾混排",
   "Folio can't make that kind of drive.": "Folio 無法建立該類型的磁碟機。",
   "For Linux only, keeping Linux's permissions.": "僅適用於 Linux，並保留 Linux 的權限。",
   "Format": "格式化",
@@ -207,6 +223,7 @@
   "Formatted %1.": "已格式化 %1。",
   "Formatting %1…": "正在格式化 %1…",
   "Format…": "格式化…",
+  "Forward": "前進",
   "Free space": "可用空間",
   "GVfs gave no local folder for the mount": "GVfs 未提供此掛載的本機資料夾",
   "Go home": "前往家目錄",
@@ -227,10 +244,20 @@
   "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.": "合併會將此資料夾中的內容加入該資料夾。其中同名的項目會被取代，被取代的項目會移至垃圾桶。",
   "Modified": "修改時間",
   "Mount": "掛載",
+  "Move %1 to %2": "將 %1 移動到 %2",
+  "Move %Ln items to %1": {
+    "other": "將 %Ln 個項目移動到 %1"
+  },
+  "Move Down": "下移",
+  "Move Up": "上移",
+  "Move some and copy others to %1": "一部分移動、一部分複製到 %1",
   "Move the selection": "移動選取範圍",
+  "Move to %1": "移動到 %1",
   "Move to the trash": "移至垃圾桶",
+  "Move without changing the selection": "移動而不變更選取狀態",
   "Moved only part of %1: %2": "只移動了 %1 的一部分：%2",
   "Moving %1: %2 of %3…": "正在移動 %1：%3 中的 %2…",
+  "Moving %1…": "正在移動 %1…",
   "Moving %L1 of %Ln items to the trash…": {
     "other": "正在將 %Ln 個項目中的第 %L1 個移至垃圾桶…"
   },
@@ -239,6 +266,9 @@
   },
   "Moving %Ln items to the trash…": {
     "other": "正在將 %Ln 個項目移至垃圾桶…"
+  },
+  "Moving %Ln items: %1 of %2…": {
+    "other": "正在移動 %Ln 個項目：%1 / %2…"
   },
   "Moving %Ln items…": {
     "other": "正在移動 %Ln 個項目…"
@@ -252,8 +282,10 @@
   "Newest first": "由新到舊",
   "Next (%1)": "下一個 (%1)",
   "Next or previous sort order": "下一個或上一個排序方式",
+  "Next: %1": "下一個：%1",
   "No USB drives or SD cards": "沒有 USB 磁碟機或 SD 卡",
   "No app is set up to open %1.": "未設定開啟 %1 的應用程式。",
+  "No applications found.": "找不到應用程式。",
   "No matches": "沒有相符項目",
   "No preview for this type. Press ⏎ to open it.": "此類型沒有預覽。按 ⏎ 開啟。",
   "Nothing matches “%1”": "沒有符合「%1」的項目",
@@ -272,6 +304,7 @@
   "Opening %1…": "正在開啟 %1…",
   "Opens with": "開啟方式",
   "Original location": "原始位置",
+  "Other Application…": "其他應用程式…",
   "Page %1 of %2": "第 %1 頁，共 %2 頁",
   "Password": "密碼",
   "Paste": "貼上",
@@ -344,6 +377,7 @@
   "Scroll": "捲動",
   "Search %1": "搜尋 %1",
   "Search %1 and below": "搜尋 %1 及其子資料夾",
+  "Search applications": "搜尋應用程式",
   "Search by extension, alone or after a name": "依副檔名搜尋，可單獨使用或接在名稱後",
   "Search this folder and below": "搜尋此資料夾及其子資料夾",
   "Searching…": "搜尋中…",
@@ -358,8 +392,11 @@
   "Show as columns": "以欄位顯示",
   "Show as grid": "以格狀顯示",
   "Show as list": "以清單顯示",
+  "Show fewer": "顯示較少",
   "Show hidden files": "顯示隱藏檔案",
   "Show in Home": "在家目錄中顯示",
+  "Show only what matches, as you type": "輸入時只顯示相符項目",
+  "Show the whole queue": "顯示整個佇列",
   "Show these shortcuts": "顯示這些快速鍵",
   "Sidebar, panes and details": "側邊欄、窗格與詳細資訊",
   "Sign in": "登入",
@@ -382,6 +419,7 @@
   "Stopped extracting; nothing was extracted.": "已停止解壓縮；未解出任何內容。",
   "Stopped extracting; only part was extracted.": "已停止解壓縮；僅解出一部分。",
   "Stopped partway: part of %1 is restored, to %2.": "中途停止：已將 %1 的一部分還原至 %2。",
+  "Take out of the queue": "從佇列中移除",
   "Target": "目標",
   "That drive is gone.": "那個磁碟機已不存在。",
   "The drive couldn't be opened.": "無法開啟該磁碟機。",
@@ -444,6 +482,9 @@
   "Works with Mac, Windows and Linux, and holds big files.": "可在 Mac、Windows 和 Linux 上使用，也能存放大型檔案。",
   "You don't have permission to open this folder.": "您沒有權限開啟此資料夾。",
   "Zoom in / out": "放大 / 縮小",
+  "and %Ln more": {
+    "other": "還有 %Ln 個"
+  },
   "click": "點擊",
   "data not yet available": "資料尚不可用",
   "drag on empty space": "在空白處拖曳",
@@ -451,6 +492,7 @@
   "incorrect password": "密碼不正確",
   "invalid file format": "檔案格式無效",
   "right-click": "右鍵點擊",
+  "type a name": "輸入名稱",
   "unknown error": "未知錯誤",
   "unsupported security scheme": "不支援的安全機制",
   "“%1” already exists in %2.": "“%1”已存在於 %2。"

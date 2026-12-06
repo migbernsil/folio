@@ -1,6 +1,7 @@
 // folio — Omarchy's file manager: airy, keyboard-first, and following the theme.
 
 #include <QDir>
+#include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
@@ -8,6 +9,7 @@
 #include <QQmlEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QTimer>
 #include <QUrl>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include "dragpicture.h"
 #include "filemanager1.h"
 #include "foldermodel.h"
+#include "helddrag.h"
 #include "inspection.h"
 #include "kineticscroll.h"
 #include "places.h"
@@ -29,7 +32,7 @@
 #include "windows.h"
 
 static constexpr const char *kPreviewSynopsis =
-    "folio preview [--hidden] [--sort name|kind|modified|oldest|size] [--follow] FILE";
+    "folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE";
 
 static void printPreviewUsage(FILE *out) {
     fprintf(out, "usage: %s\n", kPreviewSynopsis);
@@ -158,16 +161,18 @@ static void setUp(QGuiApplication &app) {
     qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
     qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
     qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
+    qmlRegisterType<HeldDrag>("Folio", 1, 0, "HeldDrag");
     // What Properties reads of the items it shows.
     qmlRegisterType<Inspection>("Folio", 1, 0, "Inspection");
 }
 
-// `folio preview [--hidden] [--sort name|kind|modified|oldest|size] [--follow] FILE`:
+// `folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE`:
 // the large look at one file, stepping through its folder. Its own process,
 // so a file that crashes a decoder only closes this window.
 static int preview(QGuiApplication &app) {
     QStringList args = app.arguments().mid(2);
     bool showHidden = false;
+    bool foldersFirst = false;
     bool follow = false;
     bool endOfOptions = false;
     QString sort = "name";
@@ -185,6 +190,10 @@ static int preview(QGuiApplication &app) {
             }
             if (arg == "--hidden") {
                 showHidden = true;
+                continue;
+            }
+            if (arg == "--folders-first") {
+                foldersFirst = true;
                 continue;
             }
             if (arg == "--follow") {
@@ -243,7 +252,7 @@ static int preview(QGuiApplication &app) {
     theme.followSystemFont();
     Thumbnails thumbnails;
     Previewer previewer;
-    previewer.start(path, showHidden, sort);
+    previewer.start(path, showHidden, sort, foldersFirst);
     if (follow)
         previewer.connectToFolio();
 
@@ -316,6 +325,7 @@ int main(int argc, char *argv[]) {
     if (!chooser && !args.isEmpty() && args.first() == "preview")
         return preview(app);
 
+    bool fileManagerService = false;
     QString target;
     bool endOfOptions = false;
     for (int i = chooser ? 1 : 0; i < args.size(); ++i) {
@@ -328,6 +338,10 @@ int main(int argc, char *argv[]) {
             if (isHelp(arg)) {
                 printUsage(stdout);
                 return 0;
+            }
+            if (!chooser && arg == "--file-manager-service") {
+                fileManagerService = true;
+                continue;
             }
             if (isOption(arg)) {
                 fprintf(stderr, "folio: unknown option: %s\n", qPrintable(arg));
@@ -364,6 +378,17 @@ int main(int argc, char *argv[]) {
     }
 
     Windows *windows = ensureSession();
+    // D-Bus activation already has a FileManager1 request waiting; let that
+    // request open the first window instead of opening Home before it arrives.
+    if (fileManagerService) {
+        if (!FileManager1::registerOn(windows))
+            return 1;
+        // Quit if activation never opens a window, without interrupting any
+        // running FileOps jobs that hold their own QEventLoopLocker.
+        QTimer::singleShot(30000, &app, [] { QEventLoopLocker idle; });
+        return app.exec();
+    }
+
     QString select;
     const QString start = Windows::startPath(target, &select);
     if (!windows->open(start, select))
