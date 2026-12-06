@@ -10,6 +10,8 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "remotemounts.h"
+
 struct Disk;
 
 struct FolioBookmark {
@@ -26,6 +28,10 @@ class Places : public QObject {
     Q_PROPERTY(QString home READ home CONSTANT)
     Q_PROPERTY(QVariantList places READ places NOTIFY changed)
     Q_PROPERTY(QVariantList pinned READ pinned NOTIFY changed)
+    // Other machines' folders kept in the sidebar: each {name, address,
+    // kind, host, icon} and, while it's mounted, `mount`, the mount's own
+    // folder, and `path`, the folder the address opens in it.
+    Q_PROPERTY(QVariantList network READ network NOTIFY changed)
     Q_PROPERTY(QVariantList views READ views NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(QVariantMap mounting READ mounting NOTIFY mountingChanged)
@@ -38,6 +44,7 @@ public:
     QString home() const { return m_home; }
     QVariantList places() const { return m_places; }
     QVariantList pinned() const { return m_pinned; }
+    QVariantList network() const { return m_network; }
     QVariantList views() const { return m_views; }
     QVariantList devices() const { return m_devices; }
     QVariantMap mounting() const;
@@ -53,6 +60,26 @@ public:
     Q_INVOKABLE bool isPinned(const QString &path) const;
     // Moves a pin to the row occupied by another pin.
     Q_INVOKABLE bool movePin(const QString &path, const QString &destination);
+
+    // Servers live in the same bookmark file as pins, as the remote
+    // addresses Nautilus and the GTK file dialogs keep there. One connected
+    // to by address is kept once it's mounted (`name` empty for its own);
+    // keeping it again changes nothing but a name given. Saving failing
+    // says so (failed).
+    Q_INVOKABLE void keepServer(const QString &address, const QString &name = {});
+    // Changes a kept server's address or name, where it is in the list.
+    Q_INVOKABLE void editServer(const QString &address, const QString &newAddress, const QString &name);
+    // Whatever shows a folder on it leaves, and it's unmounted; a password
+    // kept in the keyring stays, so connecting again doesn't ask.
+    Q_INVOKABLE void disconnectServer(const QString &address);
+    // Disconnects it and forgets the passwords kept for it, so the next
+    // time asks again.
+    Q_INVOKABLE void forgetServerPassword(const QString &address);
+    // Forgets its password, then takes it out of the sidebar.
+    Q_INVOKABLE void removeServer(const QString &address);
+    // A server's name in the sidebar, from its address alone: the last
+    // folder in it, or else its host.
+    static QString serverName(const QString &address);
 
     // Home's folders can be left out of its section (Hide in the sidebar's
     // menu) and put back (Show in Home in the folder's own menu, in home).
@@ -134,6 +161,9 @@ private:
     static QList<Mount> readMounts();
     void mountsRead();
     void refreshPinned();
+    void refreshNetwork();
+    // Unmounts a server, forgetting its password too when `forget`.
+    void letGo(const QString &address, bool forget);
     QString bookmarksPath() const;
     QString legacyBookmarksPath() const;
     QString configPath() const;
@@ -146,7 +176,8 @@ private:
 
     QString m_home;
     bool m_realHome;
-    QVariantList m_places, m_pinned, m_views, m_devices;
+    QVariantList m_places, m_pinned, m_network, m_views, m_devices;
+    RemoteMounts m_remote;
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;

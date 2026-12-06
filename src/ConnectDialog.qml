@@ -1,0 +1,187 @@
+import QtQuick
+import QtQuick.Layouts
+
+// Add Server… (Connect to Server): what kind of server, its name or address, the
+// folder on it, the user and a name for the sidebar, so nobody has to
+// know to type smb:// into the path bar. A whole address pasted into the
+// server field fills the rest in. Connecting mounts it through GVfs, which
+// asks for a password when it needs one, and keeps it in the sidebar once
+// it's mounted. From a kept server's Edit…, the same fields change it.
+FolioDialog {
+    id: dialog
+
+    property bool shown: false
+    // The server being edited: its sidebar row, or null for a new one.
+    property var editing: null
+    property string kind: "smb"
+    property string problem: ""
+    readonly property var kinds: [
+        { id: "smb", label: qsTr("Windows or Samba") },
+        { id: "sftp", label: "SFTP" },
+        { id: "dav", label: "WebDAV" },
+        { id: "ftp", label: "FTP" }
+    ]
+
+    title: editing ? qsTr("Edit Server") : qsTr("Connect to Server")
+    cardWidth: 560
+    spacing: 14
+    visible: shown
+    onScrimClicked: close()
+    Keys.onEscapePressed: close()
+
+    function open(server) {
+        editing = server || null
+        problem = ""
+        const fields = editing ? backend.fieldsFromAddress(editing.address) : ({})
+        kind = fields.kind || "smb"
+        host.text = fields.server || ""
+        folder.text = fields.folder || ""
+        user.text = fields.user || ""
+        label.text = editing ? editing.name : ""
+        shown = true
+        host.forceActiveFocus()
+    }
+    function close() {
+        shown = false
+        editing = null
+        problem = ""
+    }
+    // Another kind of server is another server: what was typed for one
+    // (a share, a user) means nothing to the next, so it starts empty.
+    function choose(id) {
+        if (id === kind)
+            return
+        kind = id
+        problem = ""
+        host.text = ""
+        folder.text = ""
+        user.text = ""
+        label.text = ""
+        host.forceActiveFocus()
+    }
+    // A whole address pasted in, or typed and left, sets every field from
+    // it; not while it's being typed, when "sftp://m" would already be one.
+    function takeAddress() {
+        const text = host.text.trim()
+        if (!text.includes("://") && !text.startsWith("\\\\"))
+            return
+        const fields = backend.fieldsFromAddress(text)
+        if (!fields.kind)
+            return
+        kind = fields.kind
+        host.text = fields.server
+        folder.text = fields.folder
+        if (fields.user)
+            user.text = fields.user
+    }
+    function submit() {
+        takeAddress()
+        const made = backend.serverFromFields(kind, host.text, folder.text, user.text)
+        if (made.problem) {
+            problem = made.problem
+            return
+        }
+        // A new address is another server: the old one is let go of and
+        // the new one connected to, asking for its password as Connect
+        // does. A new name alone is only saved.
+        const moved = editing && backend.serverAddress(editing.address) !== made.address
+        if (editing) {
+            if (moved)
+                places.disconnectServer(editing.address)
+            places.editServer(editing.address, made.address, label.text)
+        }
+        if (!editing || moved)
+            backend.connectTo(made.address, label.text)
+        close()
+    }
+
+    // The kinds of server, one picked.
+    Flow {
+        Layout.fillWidth: true
+        spacing: 6
+        Repeater {
+            model: dialog.kinds
+            PlainButton {
+                required property var modelData
+                objectName: "kind-" + modelData.id
+                // Editing, it's that server: only its own kind shows.
+                visible: !dialog.editing || dialog.kind === modelData.id
+                text: modelData.label
+                primary: dialog.kind === modelData.id
+                onClicked: dialog.choose(modelData.id)
+            }
+        }
+    }
+    PlainField {
+        id: host
+        objectName: "server"
+        Layout.fillWidth: true
+        placeholderText: qsTr("Server, as in nas.local or 192.168.1.10")
+        label: qsTr("server")
+        glyph: "server"
+        // Pasted (the paste itself goes on as usual), then read.
+        Keys.onPressed: (event) => {
+            if (event.matches(StandardKey.Paste))
+                Qt.callLater(dialog.takeAddress)
+        }
+        onEditingFinished: dialog.takeAddress()
+        onAccepted: dialog.submit()
+    }
+    PlainField {
+        id: user
+        objectName: "user"
+        Layout.fillWidth: true
+        // Left empty, each kind does its own thing: Windows asks when it
+        // connects, SSH goes as the local user, FTP as anonymous.
+        placeholderText: dialog.kind === "smb" ? qsTr("User (asked when connecting, if empty)")
+                       : dialog.kind === "sftp" ? qsTr("User (yours, if empty)")
+                       : dialog.kind === "ftp" ? qsTr("User (anonymous, if empty)")
+                       : qsTr("User (optional)")
+        label: qsTr("user")
+        glyph: "user"
+        onAccepted: dialog.submit()
+    }
+    PlainField {
+        id: folder
+        objectName: "folder"
+        Layout.fillWidth: true
+        placeholderText: dialog.kind === "smb" ? qsTr("Shared folder") : qsTr("Folder (optional)")
+        label: dialog.kind === "smb" ? qsTr("shared folder") : qsTr("folder")
+        glyph: "folder"
+        onAccepted: dialog.submit()
+    }
+    PlainField {
+        id: label
+        objectName: "label"
+        Layout.fillWidth: true
+        placeholderText: qsTr("Name in the sidebar (optional)")
+        label: qsTr("name")
+        glyph: "tag"
+        onAccepted: dialog.submit()
+    }
+    // Aligned explicitly, so that it's mirrored: a problem that starts with
+    // a server's name would otherwise follow the name's script.
+    FolioText {
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignLeft
+        visible: dialog.problem.length > 0
+        text: dialog.problem
+        color: theme.red
+        wrapMode: Text.Wrap
+    }
+
+    actions: [
+        PlainButton {
+            width: Math.min(implicitWidth, dialog.actionsWidth)
+            text: qsTr("Cancel")
+            onClicked: dialog.close()
+        },
+        PlainButton {
+            objectName: "connect"
+            width: Math.min(implicitWidth, dialog.actionsWidth)
+            text: dialog.editing ? qsTr("Save") : qsTr("Connect")
+            primary: true
+            onClicked: dialog.submit()
+        }
+    ]
+}
