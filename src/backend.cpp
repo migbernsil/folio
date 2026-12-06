@@ -553,7 +553,7 @@ void Backend::connectTo(const QString &address, const QString &name) {
 }
 
 QVariantMap Backend::serverFromFields(const QString &kind, const QString &server, const QString &folder,
-                                      const QString &user) {
+                                      const QString &user, const QString &scheme) {
     const QString host = server.trimmed();
     QString problem;
     // A whole address pasted in (smb://nas/share, \\nas\share) is taken as it is.
@@ -567,24 +567,34 @@ QVariantMap Backend::serverFromFields(const QString &kind, const QString &server
         return {{"problem", tr("Enter the server's name or address.")}};
     if (host.contains('/') || host.contains('@') || host.contains(QRegularExpression("\\s")))
         return {{"problem", tr("Enter the server alone, as in nas.local or 192.168.1.10.")}};
-    static const QHash<QString, QString> schemes{{"smb", "smb"}, {"sftp", "sftp"}, {"dav", "davs"}, {"ftp", "ftp"}};
+    static const QHash<QString, QString> schemes{{"smb", "smb"}, {"nfs", "nfs"}, {"sftp", "sftp"},
+                                                 {"dav", "davs"}, {"ftp", "ftp"}};
     if (!schemes.contains(kind))
         return {{"problem", tr("Choose what kind of server it is.")}};
+    // An address edited or pasted keeps its own: plain WebDAV stays plain,
+    // FTP over TLS stays over TLS.
+    static const QHash<QString, QString> kindOf{{"smb", "smb"}, {"nfs", "nfs"}, {"sftp", "sftp"}, {"dav", "dav"},
+                                               {"davs", "dav"}, {"ftp", "ftp"}, {"ftps", "ftp"}};
+    const QString wanted = kindOf.value(scheme) == kind ? scheme : schemes.value(kind);
     QString path = folder.trimmed();
     while (path.startsWith('/'))
         path.remove(0, 1);
     // A Windows or Samba server is mounted one shared folder at a time.
     if (kind == "smb" && path.isEmpty())
         return {{"problem", tr("Enter the shared folder, as in %1/share.").arg(host)}};
+    // An NFS server exports folders, with no list to pick one from, and
+    // lets in machines rather than users.
+    if (kind == "nfs" && path.isEmpty())
+        return {{"problem", tr("Enter the exported folder, as in /srv/share.")}};
     QUrl url;
-    url.setScheme(schemes.value(kind));
+    url.setScheme(wanted);
     // A host with a port, or an IPv6 address in brackets, as QUrl reads it.
-    const QUrl parsed(schemes.value(kind) + "://" + host);
+    const QUrl parsed(wanted + "://" + host);
     if (!parsed.isValid() || parsed.host().isEmpty())
         return {{"problem", tr("%1 isn't a server's name or address.").arg(host)}};
     url.setHost(parsed.host());
     url.setPort(parsed.port());
-    if (!user.trimmed().isEmpty())
+    if (!user.trimmed().isEmpty() && kind != "nfs")
         url.setUserName(user.trimmed());
     url.setPath("/" + path, QUrl::DecodedMode);
     const QString address = serverAddress(url.toString(QUrl::FullyEncoded), &problem);
@@ -598,7 +608,7 @@ QVariantMap Backend::fieldsFromAddress(const QString &text) {
     if (address.isEmpty())
         return {};
     const QUrl url(address);
-    static const QHash<QString, QString> kinds{{"smb", "smb"}, {"sftp", "sftp"}, {"dav", "dav"},
+    static const QHash<QString, QString> kinds{{"smb", "smb"}, {"nfs", "nfs"}, {"sftp", "sftp"}, {"dav", "dav"},
                                                {"davs", "dav"}, {"ftp", "ftp"}, {"ftps", "ftp"}};
     if (!kinds.contains(url.scheme()))
         return {};
@@ -610,7 +620,8 @@ QVariantMap Backend::fieldsFromAddress(const QString &text) {
         folder.remove(0, 1);
     while (folder.endsWith('/'))
         folder.chop(1);
-    return {{"kind", kinds.value(url.scheme())}, {"server", server}, {"folder", folder}, {"user", url.userName()}};
+    return {{"kind", kinds.value(url.scheme())}, {"scheme", url.scheme()}, {"server", server}, {"folder", folder},
+            {"user", url.userName(QUrl::FullyDecoded)}};
 }
 
 QString Backend::serverAddress(const QString &text, QString *problem) {

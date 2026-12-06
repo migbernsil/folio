@@ -154,6 +154,9 @@ Places::Places(const QString &home, QObject *parent)
     connect(&m_remote, &RemoteMounts::failed, this, [this](const QString &name, const QString &error) {
         emit failed(tr("Couldn't disconnect %1: %2").arg(name, error));
     });
+    connect(&m_remote, &RemoteMounts::forgetFailed, this, [this](const QString &error) {
+        emit failed(tr("Couldn't forget the password: %1").arg(error));
+    });
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
     if (m_realHome)
@@ -477,11 +480,14 @@ QString serverKind(const QString &scheme) {
 }
 
 // The same server and folder, however the address was written: a trailing
-// slash, or the host's case, makes no difference.
+// slash, or the host's case, makes no difference; nor, on Windows and
+// Samba, which name shares and folders in any case, the path's.
 bool sameServer(const QString &a, const QString &b) {
     auto clean = [](const QString &address) {
         QUrl url(address);
         url.setHost(url.host().toLower());
+        if (url.scheme() == "smb")
+            url.setPath(url.path(QUrl::FullyDecoded).toLower(), QUrl::DecodedMode);
         return url.adjusted(QUrl::StripTrailingSlash | QUrl::NormalizePathSegments).toString(QUrl::FullyEncoded);
     };
     return clean(a) == clean(b);
@@ -604,21 +610,24 @@ void Places::removeServer(const QString &address) {
     emit changed();
 }
 
-void Places::disconnectServer(const QString &address) {
-    letGo(address, false);
+void Places::disconnectServer(const QString &address, const QJSValue &then) {
+    letGo(address, false, [then]() mutable {
+        if (then.isCallable())
+            then.call();
+    });
 }
 
 void Places::forgetServerPassword(const QString &address) {
     letGo(address, true);
 }
 
-void Places::letGo(const QString &address, bool forget) {
+void Places::letGo(const QString &address, bool forget, std::function<void()> then) {
     for (const QVariant &row : m_network) {
         const QVariantMap server = row.toMap();
         if (sameServer(server.value("address").toString(), address) && !server.value("mount").toString().isEmpty())
             leave(server.value("mount").toString());
     }
-    m_remote.disconnect(address, forget);
+    m_remote.disconnect(address, forget, std::move(then));
 }
 
 bool Places::isPinned(const QString &path) const {

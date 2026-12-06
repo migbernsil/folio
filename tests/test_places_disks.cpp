@@ -212,6 +212,12 @@ private slots:
         QVERIFY(second);
         g_signal_emit_by_name(second, "ask-password", "Sign in", "localme", "", G_ASK_PASSWORD_NEED_PASSWORD);
         QCOMPARE(named.user(), QString("bob"));
+        // Corrected in the prompt and turned down: asked again, the
+        // correction stays.
+        named.providePassword("robert", "wrong");
+        g_signal_emit_by_name(second, "ask-password", "Sign in", "localme", "", G_ASK_PASSWORD_NEED_PASSWORD);
+        QCOMPARE(named.user(), QString("robert"));
+        QVERIFY(named.retrying());
         named.cancel();
     }
 
@@ -3691,6 +3697,15 @@ private slots:
         QVERIFY(!RemoteMounts::covers(smb + "nas/share/", QStringLiteral("sftp:") + "//nas/share"));
         QVERIFY(RemoteMounts::covers(QStringLiteral("sftp:") + "//nas/", QStringLiteral("sftp:") + "//me@nas/srv"));
         QVERIFY(!RemoteMounts::covers(QStringLiteral("sftp:") + "//nas:2222/", QStringLiteral("sftp:") + "//nas/srv"));
+        // Someone else's mount isn't ours, though one without a user is.
+        QVERIFY(!RemoteMounts::covers(QStringLiteral("sftp:") + "//alice@nas/", QStringLiteral("sftp:") + "//bob@nas/srv"));
+        QVERIFY(RemoteMounts::covers(QStringLiteral("sftp:") + "//alice@nas/", QStringLiteral("sftp:") + "//alice@nas/srv"));
+        // A Windows share is named in any case.
+        QVERIFY(RemoteMounts::covers(smb + "nas/projetos/", smb + "NAS/Projetos/Contas"));
+        QVERIFY(!RemoteMounts::covers(QStringLiteral("sftp:") + "//nas/srv/", QStringLiteral("sftp:") + "//nas/SRV"));
+        // ".." goes no further up than the server's top, and not out of a share.
+        QVERIFY(!RemoteMounts::covers(smb + "nas/share/", smb + "nas/share/../other"));
+        QVERIFY(RemoteMounts::covers(QStringLiteral("sftp:") + "//nas/", QStringLiteral("sftp:") + "//nas/../../tmp"));
     }
 
     void connectToServerMakesAddressesFromItsFields()
@@ -3722,12 +3737,30 @@ private slots:
 
         // And back, for editing a kept server.
         QCOMPARE(Backend::fieldsFromAddress("smb://me@nas/My%20Photos/"),
-                 (QVariantMap{{"kind", "smb"}, {"server", "nas"}, {"folder", "My Photos"}, {"user", "me"}}));
+                 (QVariantMap{{"kind", "smb"}, {"scheme", "smb"}, {"server", "nas"}, {"folder", "My Photos"}, {"user", "me"}}));
+        // The scheme an address had is kept: FTP over TLS isn't made plain
+        // FTP, nor plain WebDAV made HTTPS.
+        const auto rebuilt = [](const QString &address) {
+            const QVariantMap f = Backend::fieldsFromAddress(address);
+            return Backend::serverFromFields(f.value("kind").toString(), f.value("server").toString(),
+                                             f.value("folder").toString(), f.value("user").toString(),
+                                             f.value("scheme").toString()).value("address").toString();
+        };
+        QCOMPARE(rebuilt("ftps://me@files.example/in"), QString("ftps://me@files.example/in"));
+        QCOMPARE(rebuilt("dav://intranet/docs"), QString("dav://intranet/docs"));
+        QCOMPARE(rebuilt("davs://cloud/dav"), QString("davs://cloud/dav"));
+        // A scheme of another kind is no hint.
+        QCOMPARE(Backend::serverFromFields("dav", "cloud", "x", {}, "ftps").value("address").toString(), QString("davs://cloud/x"));
+        // NFS: an exported folder, and no user.
+        QCOMPARE(rebuilt("nfs://store/srv/share"), QString("nfs://store/srv/share"));
+        QCOMPARE(Backend::serverFromFields("nfs", "store", "/srv/share", "me").value("address").toString(),
+                 QString("nfs://store/srv/share"));
+        QVERIFY(!Backend::serverFromFields("nfs", "store", "", {}).value("problem").toString().isEmpty());
         QCOMPARE(Backend::fieldsFromAddress("davs://cloud:8443/dav").value("server").toString(), QString("cloud:8443"));
         QCOMPARE(Backend::fieldsFromAddress("davs://cloud:8443/dav").value("kind").toString(), QString("dav"));
         QCOMPARE(Backend::fieldsFromAddress("sftp://[fe80::1]/").value("server").toString(), QString("[fe80::1]"));
         QVERIFY(Backend::fieldsFromAddress("/home/me").isEmpty());
-        QVERIFY(Backend::fieldsFromAddress("nfs://host/export").isEmpty());
+        QCOMPARE(Backend::fieldsFromAddress("nfs://host/export").value("kind").toString(), QString("nfs"));
     }
 
     void sidebarNetworkSectionConnectsAndDisconnects()
@@ -3961,10 +3994,14 @@ private slots:
                     function editServer(address, newAddress, name) {
                         win.edits = win.edits.concat([address + " > " + newAddress + " > " + name])
                     }
-                    function disconnectServer(address) {
+                    function disconnectServer(address, then) {
                         win.edits = win.edits.concat(["disconnect " + address])
+                        win.letGo = then
                     }
                 }
+                // What disconnectServer calls once the old mount is gone.
+                property var letGo: null
+                function finishLetGo() { const then = letGo; letGo = null; if (then) then() }
                 ConnectDialog { id: dialog; objectName: "dialog"; anchors.fill: parent }
             }
         )", QUrl::fromLocalFile(sourceFolder() + "/ConnectDialogTest.qml"));
@@ -4094,9 +4131,12 @@ private slots:
         field("folder")->setProperty("text", QString("data"));
         QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
         QCOMPARE(root->property("edits").toStringList(),
-                 (QStringList{"disconnect sftp://me@server:2222/srv",
-                              "sftp://me@server:2222/srv > sftp://me@server:2222/data > Server"}));
-        QCOMPARE(kept.count(), 2);
+                 (QStringList{"sftp://me@server:2222/srv > sftp://me@server:2222/data > Server",
+                              "disconnect sftp://me@server:2222/srv"}));
+        // Not connected to until the old one has let go.
+        QCOMPARE(kept.count(), 1);
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QTRY_COMPARE(kept.count(), 2);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://me@server:2222/data"));
         QVERIFY(!dialog->isVisible());
         Mounter::known().remove("sftp://me@server:2222/data");
@@ -4107,8 +4147,9 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, server)));
         field("user")->setProperty("text", QString("you"));
         QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
-        QCOMPARE(root->property("edits").toStringList().first(), QString("disconnect sftp://me@server:2222/srv"));
-        QCOMPARE(kept.count(), 3);
+        QCOMPARE(root->property("edits").toStringList().last(), QString("disconnect sftp://me@server:2222/srv"));
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QTRY_COMPARE(kept.count(), 3);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://you@server:2222/srv"));
         Mounter::known().remove("sftp://you@server:2222/srv");
         Mounter::known().remove("smb://me@nas/My%20Photos");

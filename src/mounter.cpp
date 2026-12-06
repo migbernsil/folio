@@ -43,13 +43,13 @@ struct MounterCallbacks {
         g_signal_stop_emission_by_name(op, "ask-password");
         auto *self = static_cast<Mounter *>(data);
         self->m_prompt = QString::fromUtf8(message).trimmed();
-        // The user named in the address, or typed for it already (a second
-        // try); not the local user GVfs offers otherwise, which is rarely
+        // The user named in the address, or, on a second try, the one typed
+        // the last time (corrected, maybe); not the local user GVfs offers otherwise, which is rarely
         // the one on another machine, and which GVfs falls back to anyway
         // when it's left empty.
         Q_UNUSED(user);
-        const QString named = QUrl(self->m_url).userName();
-        self->m_user = named.isEmpty() ? self->m_typedUser : named;
+        const QString named = QUrl(self->m_url).userName(QUrl::FullyDecoded);
+        self->m_user = self->m_answered || named.isEmpty() ? self->m_typedUser : named;
         // GVfs asks on the same operation again when the server turned the
         // last answer down.
         self->m_retrying = self->m_answered;

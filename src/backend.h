@@ -143,13 +143,17 @@ public:
     // Connects to a server from Connect to Server, and keeps it in the
     // sidebar under `name` once it's mounted (its own name when empty).
     Q_INVOKABLE void connectTo(const QString &address, const QString &name = {});
-    // The address Connect to Server's fields make: `kind` is smb, sftp, dav
-    // or ftp; `server` a host (with a port, if any), or a whole address
-    // pasted in, which wins over the rest. {address} or {problem}.
+    // The address Connect to Server's fields make: `kind` is smb, nfs,
+    // sftp, dav or ftp (an NFS address has no user); `server` a host (with a port, if any), or a whole address
+    // pasted in, which wins over the rest. `scheme`, when it's one of the
+    // kind's (dav or davs, ftp or ftps), is the one the address had, kept
+    // as it was; otherwise WebDAV goes over HTTPS and FTP plain.
+    // {address} or {problem}.
     Q_INVOKABLE static QVariantMap serverFromFields(const QString &kind, const QString &server,
-                                                     const QString &folder, const QString &user);
-    // The other way round: an address's {kind, server, folder, user} for
-    // those fields, or empty when it isn't one they make.
+                                                     const QString &folder, const QString &user,
+                                                     const QString &scheme = {});
+    // The other way round: an address's {kind, scheme, server, folder,
+    // user} for those fields, or empty when it isn't one they make.
     Q_INVOKABLE static QVariantMap fieldsFromAddress(const QString &address);
     Q_INVOKABLE QString completePath(const QString &text) const;
     // Space: opens the large preview of a file in its own process, or closes

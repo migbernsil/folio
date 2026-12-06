@@ -3,6 +3,8 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QList>
+#include <QJSValue>
+#include <functional>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -71,7 +73,9 @@ public:
     Q_INVOKABLE void editServer(const QString &address, const QString &newAddress, const QString &name);
     // Whatever shows a folder on it leaves, and it's unmounted; a password
     // kept in the keyring stays, so connecting again doesn't ask.
-    Q_INVOKABLE void disconnectServer(const QString &address);
+    // `then`, a function, is called once it's let go of (or wasn't
+    // mounted), whether or not it would unmount.
+    Q_INVOKABLE void disconnectServer(const QString &address, const QJSValue &then = QJSValue());
     // Disconnects it and forgets the passwords kept for it, so the next
     // time asks again.
     Q_INVOKABLE void forgetServerPassword(const QString &address);
@@ -163,7 +167,7 @@ private:
     void refreshPinned();
     void refreshNetwork();
     // Unmounts a server, forgetting its password too when `forget`.
-    void letGo(const QString &address, bool forget);
+    void letGo(const QString &address, bool forget, std::function<void()> then = {});
     QString bookmarksPath() const;
     QString legacyBookmarksPath() const;
     QString configPath() const;

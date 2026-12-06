@@ -1,5 +1,6 @@
 #include "remotemounts.h"
 
+#include <QDir>
 #include <QPointer>
 #include <memory>
 #include <QUrl>
@@ -48,6 +49,13 @@ struct RemoteMountsCallbacks {
         QPointer<RemoteMounts> owner;
         QString address;
         bool forget = false;
+        std::function<void()> done;
+        // Once it's let go of, or wouldn't be; not once Folio is closing,
+        // when what asked for it has gone.
+        ~Pending() {
+            if (done && owner)
+                done();
+        }
     };
 
     // GVfs's own answer to which mount the address is on: no waiting for
@@ -114,17 +122,19 @@ QHash<QString, RemoteMounts::Found> RemoteMounts::find(const QStringList &addres
                 const QString top = pathOf(root);
                 if (top.isEmpty())
                     continue;
-                // The folder the address opens, inside the mount.
-                QString inside = QUrl(address).path(QUrl::FullyDecoded);
+                // The folder the address opens, inside the mount: its path
+                // past the mount's top, "..", never above it, as covers()
+                // read it.
                 char *rootUri = g_file_get_uri(root);
-                const QString base = QUrl(QString::fromUtf8(rootUri ? rootUri : "")).path(QUrl::FullyDecoded);
+                QString base = QDir::cleanPath(QUrl(QString::fromUtf8(rootUri ? rootUri : "")).path(QUrl::FullyDecoded));
                 g_free(rootUri);
-                inside = inside.mid(base.length());
-                while (inside.startsWith('/'))
-                    inside.remove(0, 1);
-                while (inside.endsWith('/'))
-                    inside.chop(1);
-                found.insert(address, {top, inside.isEmpty() ? top : top + '/' + inside});
+                if (!base.endsWith('/'))
+                    base += '/';
+                const QString inside = QDir::cleanPath("/" + QUrl(address).path(QUrl::FullyDecoded) + "/").mid(base.length());
+                const QString folder = QDir::cleanPath(top + '/' + inside);
+                if (folder != top && !folder.startsWith(top + '/'))
+                    continue;
+                found.insert(address, {top, folder});
             }
         }
         g_object_unref(root);
@@ -138,23 +148,28 @@ bool RemoteMounts::covers(const QString &rootUri, const QString &address) {
     if (top.scheme() != url.scheme() || top.host().compare(url.host(), Qt::CaseInsensitive) != 0
         || top.port() != url.port())
         return false;
-    QString base = top.path(QUrl::FullyDecoded);
+    // Signed in as someone else is someone else's mount.
+    const QString theirs = top.userName(QUrl::FullyDecoded), ours = url.userName(QUrl::FullyDecoded);
+    if (!theirs.isEmpty() && !ours.isEmpty() && theirs != ours)
+        return false;
+    QString base = QDir::cleanPath(top.path(QUrl::FullyDecoded));
     if (!base.endsWith('/'))
         base += '/';
-    QString path = url.path(QUrl::FullyDecoded);
+    // "..": no further up than the server's top.
+    QString path = QDir::cleanPath("/" + url.path(QUrl::FullyDecoded));
     if (!path.endsWith('/'))
         path += '/';
-    return path.startsWith(base);
+    return path.startsWith(base, url.scheme() == "smb" ? Qt::CaseInsensitive : Qt::CaseSensitive);
 }
 
-void RemoteMounts::disconnect(const QString &address, bool forget) {
+void RemoteMounts::disconnect(const QString &address, bool forget, std::function<void()> done) {
     // The password goes at once, not once it's unmounted: connecting again
     // straight away, or an unmount that fails, must still be asked for it.
     if (forget)
         forgetPassword(address);
     GFile *file = g_file_new_for_uri(address.toUtf8().constData());
     g_file_find_enclosing_mount_async(file, G_PRIORITY_DEFAULT, nullptr, RemoteMountsCallbacks::found,
-                                      new RemoteMountsCallbacks::Pending{QPointer<RemoteMounts>(this), address, forget});
+                                      new RemoteMountsCallbacks::Pending{QPointer<RemoteMounts>(this), address, forget, std::move(done)});
     g_object_unref(file);
 }
 
@@ -188,13 +203,23 @@ struct Secrets {
 };
 } // namespace
 
+struct Forgetting {
+    QPointer<RemoteMounts> owner;
+    GHashTable *attributes;
+};
+
 void RemoteMountsCallbacks::cleared(GObject *, GAsyncResult *result, gpointer data) {
-    g_hash_table_unref(static_cast<GHashTable *>(data));
+    std::unique_ptr<Forgetting> forgetting(static_cast<Forgetting *>(data));
+    g_hash_table_unref(forgetting->attributes);
     GError *error = nullptr;
+    // Nothing kept is no error; a keyring that wouldn't (locked, or none
+    // running) is said, so a password isn't left behind unnoticed.
     Secrets::get().finish(result, &error);
-    // Nothing kept, or no keyring to ask: nothing to forget.
-    if (error)
+    if (error) {
+        if (forgetting->owner)
+            emit forgetting->owner->forgetFailed(QString::fromUtf8(error->message));
         g_error_free(error);
+    }
 }
 
 void RemoteMounts::forgetPassword(const QString &address) {
@@ -208,5 +233,6 @@ void RemoteMounts::forgetPassword(const QString &address) {
     GHashTable *attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(attributes, g_strdup("server"), g_strdup(url.host().toUtf8().constData()));
     g_hash_table_insert(attributes, g_strdup("protocol"), g_strdup(url.scheme().toUtf8().constData()));
-    secrets.clear(*secrets.networkSchema, attributes, nullptr, RemoteMountsCallbacks::cleared, attributes);
+    secrets.clear(*secrets.networkSchema, attributes, nullptr, RemoteMountsCallbacks::cleared,
+                  new Forgetting{QPointer<RemoteMounts>(this), attributes});
 }

@@ -14,9 +14,13 @@ FolioDialog {
     // The server being edited: its sidebar row, or null for a new one.
     property var editing: null
     property string kind: "smb"
+    // The scheme of the address edited or pasted (davs, ftps), kept as it
+    // was; empty for one made from the fields alone.
+    property string scheme: ""
     property string problem: ""
     readonly property var kinds: [
         { id: "smb", label: qsTr("Windows or Samba") },
+        { id: "nfs", label: "NFS" },
         { id: "sftp", label: "SFTP" },
         { id: "dav", label: "WebDAV" },
         { id: "ftp", label: "FTP" }
@@ -34,6 +38,7 @@ FolioDialog {
         problem = ""
         const fields = editing ? backend.fieldsFromAddress(editing.address) : ({})
         kind = fields.kind || "smb"
+        scheme = fields.scheme || ""
         host.text = fields.server || ""
         folder.text = fields.folder || ""
         user.text = fields.user || ""
@@ -52,6 +57,7 @@ FolioDialog {
         if (id === kind)
             return
         kind = id
+        scheme = ""
         problem = ""
         host.text = ""
         folder.text = ""
@@ -69,6 +75,7 @@ FolioDialog {
         if (!fields.kind)
             return
         kind = fields.kind
+        scheme = fields.scheme
         host.text = fields.server
         folder.text = fields.folder
         if (fields.user)
@@ -76,7 +83,7 @@ FolioDialog {
     }
     function submit() {
         takeAddress()
-        const made = backend.serverFromFields(kind, host.text, folder.text, user.text)
+        const made = backend.serverFromFields(kind, host.text, folder.text, user.text, scheme)
         if (made.problem) {
             problem = made.problem
             return
@@ -85,13 +92,19 @@ FolioDialog {
         // the new one connected to, asking for its password as Connect
         // does. A new name alone is only saved.
         const moved = editing && backend.serverAddress(editing.address) !== made.address
-        if (editing) {
-            if (moved)
-                places.disconnectServer(editing.address)
-            places.editServer(editing.address, made.address, label.text)
+        const name = label.text
+        if (!editing) {
+            backend.connectTo(made.address, name)
+        } else if (moved) {
+            // Connected to once the old one has let go: the same share as
+            // another user would otherwise open the old mount on its way out.
+            const old = editing.address
+            const pane = backend
+            places.editServer(old, made.address, name)
+            places.disconnectServer(old, () => pane.connectTo(made.address, name))
+        } else {
+            places.editServer(editing.address, made.address, name)
         }
-        if (!editing || moved)
-            backend.connectTo(made.address, label.text)
         close()
     }
 
@@ -130,6 +143,8 @@ FolioDialog {
     PlainField {
         id: user
         objectName: "user"
+        // NFS lets in machines, not users.
+        visible: dialog.kind !== "nfs"
         Layout.fillWidth: true
         // Left empty, each kind does its own thing: Windows asks when it
         // connects, SSH goes as the local user, FTP as anonymous.
@@ -145,8 +160,10 @@ FolioDialog {
         id: folder
         objectName: "folder"
         Layout.fillWidth: true
-        placeholderText: dialog.kind === "smb" ? qsTr("Shared folder") : qsTr("Folder (optional)")
-        label: dialog.kind === "smb" ? qsTr("shared folder") : qsTr("folder")
+        placeholderText: dialog.kind === "smb" ? qsTr("Shared folder")
+                       : dialog.kind === "nfs" ? qsTr("Exported folder, as in /srv/share")
+                       : qsTr("Folder (optional)")
+        label: dialog.kind === "smb" ? qsTr("shared folder") : dialog.kind === "nfs" ? qsTr("exported folder") : qsTr("folder")
         glyph: "folder"
         onAccepted: dialog.submit()
     }
