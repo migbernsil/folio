@@ -1,5 +1,7 @@
 #include "test_helpers.h"
 
+#include <sys/mount.h>
+
 #include <QDragLeaveEvent>
 #include <QWindow>
 
@@ -6091,6 +6093,43 @@ private slots:
 
         QVERIFY(Inspection::read(home.filePath("never")).value("missing").toBool());
         QVERIFY(Inspection::read(home.path()).value("isDir").toBool());
+    }
+
+    void inspectionRereadsPermissionsOffTheWindow()
+    {
+        QTemporaryDir home;
+        const QString file = home.filePath("notes.txt");
+        write(file, "hello");
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0644) == 0);
+        // Only the permissions and owner, nothing that reads the file.
+        const QVariantMap mode = Inspection::readMode(file);
+        QCOMPARE(mode.value("octal").toString(), QString("0644"));
+        QCOMPARE(mode.value("permissions").toString(), QString("rw-r--r--"));
+        QVERIFY(mode.value("yours").toBool());
+        QVERIFY(!mode.contains("mime") && !mode.contains("size"));
+        QVERIFY(Inspection::readMode(home.filePath("never")).isEmpty());
+
+        // Changed, it's read again off the window, and the rest stays.
+        Inspection inspection;
+        inspection.setPaths({file});
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), QString("0644"));
+        const QString mime = inspection.facts().value("mime").toString();
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0600) == 0);
+        QSignalSpy changed(&inspection, &Inspection::factsChanged);
+        inspection.rereadMode();
+        QCOMPARE(inspection.facts().value("octal").toString(), QString("0644"));
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), QString("0600"));
+        QCOMPARE(inspection.facts().value("mime").toString(), mime);
+        // Another item by then: the late answer is dropped.
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0640) == 0);
+        inspection.rereadMode();
+        const QString other = home.filePath("other.txt");
+        write(other, "x");
+        inspection.setPaths({other});
+        const QString own = Inspection::readMode(other).value("octal").toString();
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), own);
+        QTest::qWait(200);
+        QCOMPARE(inspection.facts().value("octal").toString(), own);
     }
 
     void fileOpsFolderCopyReportsByteProgress()
