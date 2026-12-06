@@ -28,6 +28,9 @@ public:
     QStringList paths() const { return m_paths; }
     void setPaths(const QStringList &paths);
     QVariantMap facts() const { return m_facts; }
+    // Reads one item's owner and permissions again, after they've changed,
+    // leaving the rest (a folder's count among them) as it is.
+    Q_INVOKABLE void rereadMode();
     bool measuring() const { return m_measuring; }
 
     // What's read of one item at once: everything but a folder's size.

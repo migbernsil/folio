@@ -653,6 +653,37 @@ private slots:
         QCOMPARE(FileOps::foldHandlerRepeats({other, writer, twin}), QVariantList({other, writer, twin}));
     }
 
+    void fileOpsSetsWhoMayUseAFileOrFolder()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("plan.md"), folder = dir.filePath("work"), link = dir.filePath("link");
+        write(file, "plan");
+        QVERIFY(QDir(dir.path()).mkdir("work"));
+        QVERIFY(QFile::link(file, link));
+        const auto mode = [](const QString &path) {
+            struct stat st;
+            return ::lstat(QFile::encodeName(path).constData(), &st) == 0 ? int(st.st_mode & 07777) : -1;
+        };
+        FileOps ops;
+        QSignalSpy changed(&ops, &FileOps::modesChanged);
+
+        QCOMPARE(ops.setMode(file, 0640), QString());
+        QCOMPARE(mode(file), 0640);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(changed.first().first().toStringList(), QStringList{file});
+
+        // Only the nine bits for who may do what: a folder's setgid stays.
+        QVERIFY(::chmod(QFile::encodeName(folder).constData(), 02755) == 0);
+        QCOMPARE(ops.setMode(folder, 0700 | 04000), QString());
+        QCOMPARE(mode(folder), 02700);
+
+        // Never through a link, so its target is left as it was.
+        QVERIFY(!ops.setMode(link, 0777).isEmpty());
+        QCOMPARE(mode(file), 0640);
+        QVERIFY(!ops.setMode(dir.filePath("gone"), 0600).isEmpty());
+        QCOMPARE(changed.count(), 2);
+    }
+
     void fileOpsMakesFilesExecutable()
     {
         // Run is allowed for whoever may read, and taken away from

@@ -1493,11 +1493,13 @@ private slots:
         Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
         Backend backend(home.path());
         Places places(home.path());
+        FileOps fileOps;
         QQmlEngine engine;
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
         QQmlComponent component(&engine);
         component.setData("import QtQuick\n"
                           "Window {\n"
@@ -1514,8 +1516,56 @@ private slots:
         auto *dialog = root->findChild<QQuickItem *>("dialog");
         QVERIFY(dialog);
 
+        using P = QFileDevice;
+        QVERIFY(QFile::setPermissions(home.filePath("work"), P::ReadOwner | P::WriteOwner | P::ExeOwner
+                                      | P::ReadGroup | P::ExeGroup | P::ReadOther | P::ExeOther));
+        QVERIFY(QFile::setPermissions(home.filePath("work/plan.md"), P::ReadOwner | P::WriteOwner | P::ExeOwner
+                                      | P::ReadGroup | P::ExeGroup));
+        // Made by a Repeater, so found among the items drawn, not by name.
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> drawn = [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name)
+                return item;
+            for (QQuickItem *child : item->childItems())
+                if (QQuickItem *found = drawn(child, name))
+                    return found;
+            return nullptr;
+        };
+        // The boxes for who may do what: the owner's read, write and run,
+        // then the group's, then everyone else's.
+        const auto ticked = [&]() {
+            QString marks;
+            for (int i = 0; i < 9; ++i) {
+                QQuickItem *box = drawn(dialog, QString("access%1").arg(i));
+                marks += box && box->property("checked").toBool() ? "x" : "-";
+            }
+            return marks;
+        };
+        const auto boxText = [&](int i) {
+            QQuickItem *box = drawn(dialog, QString("access%1").arg(i));
+            return box ? box->property("text").toString() : QString();
+        };
+        const auto permissions = [&]() {
+            QQuickItem *value = drawn(dialog, "permissionsValue");
+            return value ? value->property("text").toString() : QString();
+        };
+
         QMetaObject::invokeMethod(window, "open", Q_ARG(QVariant, QStringList{home.filePath("work")}));
         QVERIFY(dialog->isVisible());
+        // As ls writes it, and in boxes once asked for; a folder's r and x
+        // are listing it and going into it.
+        QTRY_COMPARE(permissions(), QString("rwx r-x r-x  (0755)"));
+        QTRY_VERIFY(!drawn(dialog, "access")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(drawn(dialog, "accessButton"), "clicked"));
+        QTRY_VERIFY(drawn(dialog, "access")->isVisible());
+        QCOMPARE(ticked(), QString("xxxx-xx-x"));
+        QCOMPARE(boxText(0), QString("List"));
+        QCOMPARE(boxText(2), QString("Access"));
+        // Dates have the year in full.
+        auto *created = dialog->findChild<QQuickItem *>("createdValue");
+        QVERIFY(created);
+        if (created->isVisible())
+            QVERIFY2(created->property("text").toString().contains(QString::number(QDate::currentDate().year())),
+                     qPrintable(created->property("text").toString()));
         QCOMPARE(dialog->property("title").toString(), QString("work"));
         QTRY_VERIFY(dialog->property("facts").toMap().value("measured").toBool());
         const QVariantMap facts = dialog->property("facts").toMap();
@@ -1526,6 +1576,53 @@ private slots:
         QVERIFY(size);
         QVERIFY2(size->property("text").toString().contains(" bytes)"), qPrintable(size->property("text").toString()));
 
+        QTest::keyClick(window, Qt::Key_Escape);
+        QVERIFY(!dialog->isVisible());
+
+        // A file's: read, write and run, and nothing at all for others; its
+        // boxes start closed again.
+        QMetaObject::invokeMethod(window, "open", Q_ARG(QVariant, QStringList{home.filePath("work/plan.md")}));
+        QTRY_COMPARE(permissions(), QString("rwx r-x ---  (0750)"));
+        QTRY_VERIFY(!drawn(dialog, "access")->isVisible());
+        // By the keyboard: Close has it, up is the button, Return opens the
+        // boxes, down goes through them, and down from the last is Close.
+        QQuickItem *accessButton = drawn(dialog, "accessButton");
+        QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->property("text").toString() == "Close");
+        QTest::keyClick(window, Qt::Key_Up);
+        QVERIFY(accessButton->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(dialog->isVisible());
+        QTRY_VERIFY(drawn(dialog, "access")->isVisible());
+        QTRY_COMPARE(drawn(dialog, "access")->height(), drawn(dialog, "access")->property("openHeight").toReal());
+        QCOMPARE(ticked(), QString("xxxx-x---"));
+        QTest::keyClick(window, Qt::Key_Down);
+        QVERIFY(drawn(dialog, "access0")->hasActiveFocus());
+        // Return ticks a box as Space and a click do, and the line follows.
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(dialog->isVisible());
+        QTRY_COMPARE(permissions(), QString("-wx r-x ---  (0350)"));
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(permissions(), QString("rwx r-x ---  (0750)"));
+        QTest::keyClick(window, Qt::Key_Right);
+        QVERIFY(drawn(dialog, "access1")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QVERIFY(drawn(dialog, "access7")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(window->activeFocusItem()->property("text").toString(), QString("Close"));
+        QTest::keyClick(window, Qt::Key_Up);
+        QVERIFY(accessButton->hasActiveFocus());
+        QCOMPARE(boxText(0), QString("Read"));
+        QCOMPARE(boxText(2), QString("Run"));
+        // One's own: ticking a box changes the file, and the line follows.
+        QQuickItem *othersRead = drawn(dialog, "access6");
+        QVERIFY(othersRead->isEnabled());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          othersRead->mapToScene(QPointF(9, othersRead->height() / 2)).toPoint());
+        QTRY_VERIFY(QFileInfo(home.filePath("work/plan.md")).permissions() & QFileDevice::ReadOther);
+        QTRY_COMPARE(permissions(), QString("rwx r-x r--  (0754)"));
+        QCOMPARE(ticked(), QString("xxxx-xx--"));
+        QCOMPARE(dialog->property("facts").toMap().value("kind").toString(), QString("text"));
         QTest::keyClick(window, Qt::Key_Escape);
         QVERIFY(!dialog->isVisible());
 
