@@ -2089,6 +2089,23 @@ private slots:
         QCOMPARE(window->property("answer").toString(), QString());
     }
 
+    void propertiesShortcutWithNothingSelectedShowsTheFolder()
+    {
+        // An empty folder, where nothing can be selected: Ctrl+I is the
+        // folder's own Properties, as on empty space.
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("empty"));
+        const QString empty = QDir(dir.filePath("empty")).absolutePath();
+        FolioWindowFixture f(dir.path(), empty, QStringLiteral("list"), QSize(900, 600), 0);
+        QVERIFY(f.ready);
+        QTest::keyClick(f.window, Qt::Key_I, Qt::ControlModifier);
+        QQuickItem *dialog = nullptr;
+        QTRY_VERIFY((dialog = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfProperty("showAccess") >= 0;
+        })));
+        QCOMPARE(dialog->property("paths").toStringList(), QStringList{empty});
+    }
+
     void propertiesSaysHowBigAFolderIs()
     {
         // Properties counts a folder in the background, and Escape closes it.
