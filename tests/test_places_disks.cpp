@@ -4144,12 +4144,14 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, server)));
         field("folder")->setProperty("text", QString("data"));
         QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
-        QCOMPARE(root->property("edits").toStringList(),
-                 (QStringList{"sftp://me@server:2222/srv > sftp://me@server:2222/data > Server",
-                              "disconnect sftp://me@server:2222/srv"}));
-        // Not connected to until the old one has let go.
+        // Let go of first, while its row still says where it's mounted (so
+        // the panes on it leave); changed and connected to only then.
+        QCOMPARE(root->property("edits").toStringList(), QStringList{"disconnect sftp://me@server:2222/srv"});
         QCOMPARE(kept.count(), 1);
         QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(root->property("edits").toStringList(),
+                 (QStringList{"disconnect sftp://me@server:2222/srv",
+                              "sftp://me@server:2222/srv > sftp://me@server:2222/data > Server"}));
         QTRY_COMPARE(kept.count(), 2);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://me@server:2222/data"));
         QVERIFY(!dialog->isVisible());
@@ -4161,8 +4163,10 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, server)));
         field("user")->setProperty("text", QString("you"));
         QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
-        QCOMPARE(root->property("edits").toStringList().last(), QString("disconnect sftp://me@server:2222/srv"));
+        QCOMPARE(root->property("edits").toStringList(), QStringList{"disconnect sftp://me@server:2222/srv"});
         QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(root->property("edits").toStringList().last(),
+                 QString("sftp://me@server:2222/srv > sftp://you@server:2222/srv > Server"));
         QTRY_COMPARE(kept.count(), 3);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://you@server:2222/srv"));
         Mounter::known().remove("sftp://you@server:2222/srv");

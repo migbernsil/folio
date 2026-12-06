@@ -98,12 +98,17 @@ FolioDialog {
         if (!editing) {
             backend.connectTo(made.address, name)
         } else if (moved) {
-            // Connected to once the old one has let go: the same share as
-            // another user would otherwise open the old mount on its way out.
+            // Let go of first, while its row still says where it's mounted,
+            // so every pane on it leaves; then changed, and connected to:
+            // the same share as another user would otherwise open the old
+            // mount on its way out.
             const old = editing.address
             const pane = backend
-            places.editServer(old, made.address, name)
-            places.disconnectServer(old, () => pane.connectTo(made.address, name))
+            const store = places
+            store.disconnectServer(old, () => {
+                store.editServer(old, made.address, name)
+                pane.connectTo(made.address, name)
+            })
         } else {
             places.editServer(editing.address, made.address, name)
         }
