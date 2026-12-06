@@ -29,13 +29,17 @@ public:
     void setPaths(const QStringList &paths);
     QVariantMap facts() const { return m_facts; }
     // Reads one item's owner and permissions again, after they've changed,
-    // leaving the rest (a folder's count among them) as it is.
+    // leaving the rest (a folder's count among them) as it is. Off the UI
+    // thread: on a slow drive or network share even that can take a while.
     Q_INVOKABLE void rereadMode();
     bool measuring() const { return m_measuring; }
 
     // What's read of one item at once: everything but a folder's size.
     // Static, for tests.
     static QVariantMap read(const QString &path);
+    // Only its permissions and owner (mode, permissions, octal, owner,
+    // group, yours). Static, for tests.
+    static QVariantMap readMode(const QString &path);
     // A mode as octal digits ("0755"), and as ls writes it ("rwxr-xr-x").
     static QString octal(uint mode);
     static QString symbolic(uint mode);
@@ -64,6 +68,9 @@ private:
     QStringList m_paths;
     QVariantMap m_facts;
     bool m_measuring = false;
+    // Which reading of the permissions is the latest: an earlier one that
+    // finishes later is dropped.
+    int m_modeReads = 0;
     // The running count's flag, set to stop it when the paths change or
     // the dialog goes.
     std::shared_ptr<std::atomic<bool>> m_stop;

@@ -126,17 +126,56 @@ QVariantMap Inspection::read(const QString &path) {
     return facts;
 }
 
+QVariantMap Inspection::readMode(const QString &path) {
+    QVariantMap facts;
+    const QByteArray encoded = QFile::encodeName(path);
+    const unsigned wanted = STATX_MODE | STATX_UID | STATX_GID;
+    struct statx stx{};
+    if (::statx(AT_FDCWD, encoded.constData(), 0, wanted, &stx) != 0
+        && ::statx(AT_FDCWD, encoded.constData(), AT_SYMLINK_NOFOLLOW, wanted, &stx) != 0)
+        return facts;
+    if (stx.stx_mask & STATX_MODE) {
+        facts.insert("permissions", symbolic(stx.stx_mode));
+        facts.insert("octal", octal(stx.stx_mode));
+        facts.insert("mode", int(stx.stx_mode & 07777));
+    }
+    if (stx.stx_mask & STATX_UID) {
+        facts.insert("owner", userName(stx.stx_uid));
+        facts.insert("yours", stx.stx_uid == ::geteuid());
+    }
+    if (stx.stx_mask & STATX_GID)
+        facts.insert("group", groupName(stx.stx_gid));
+    return facts;
+}
+
 void Inspection::rereadMode() {
     if (m_paths.size() != 1)
         return;
-    const QVariantMap now = read(m_paths.first());
-    for (const char *key : {"mode", "permissions", "octal", "owner", "group", "yours"}) {
-        if (now.contains(key))
-            m_facts.insert(key, now.value(key));
-        else
-            m_facts.remove(key);
-    }
-    emit factsChanged();
+    const QString path = m_paths.first();
+    const int reading = ++m_modeReads;
+    auto *watcher = new QFutureWatcher<QVariantMap>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path, reading] {
+        watcher->deleteLater();
+        // Another item by now, or a later reading on its way.
+        if (reading != m_modeReads || m_paths != QStringList{path})
+            return;
+        const QVariantMap now = watcher->result();
+        for (const char *key : {"mode", "permissions", "octal", "owner", "group", "yours"}) {
+            if (now.contains(key))
+                m_facts.insert(key, now.value(key));
+            else
+                m_facts.remove(key);
+        }
+        emit factsChanged();
+    });
+    // A thread of its own, as the count has: one stuck on a mount that
+    // stopped answering holds up nothing else.
+    static QThreadPool *const modes = [] {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(1);
+        return pool;
+    }();
+    watcher->setFuture(QtConcurrent::run(modes, &Inspection::readMode, path));
 }
 
 Inspection::Totals Inspection::measure(const QStringList &paths, const std::atomic<bool> &stop,
@@ -238,6 +277,18 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         if (!S_ISDIR(st.st_mode))
             continue;
         const dev_t drive = st.st_dev;
+        // A bind mount is on the same drive as the folder it's mounted in,
+        // so the drive alone doesn't stop the count at it; the mount it's
+        // on does. And each folder once: a bind mount of a folder above
+        // would lead back into it again and again.
+        const auto mountOf = [](int dirfd, const char *name, int flags) -> std::optional<quint64> {
+            struct statx sx{};
+            if (::statx(dirfd, name, flags, STATX_MNT_ID, &sx) != 0 || !(sx.stx_mask & STATX_MNT_ID))
+                return std::nullopt;
+            return quint64(sx.stx_mnt_id);
+        };
+        const std::optional<quint64> mount = mountOf(AT_FDCWD, top.constData(), 0);
+        QSet<QPair<dev_t, ino_t>> visited{qMakePair(st.st_dev, st.st_ino)};
         std::vector<QByteArray> folders{top};
         while (!folders.empty() && !stop) {
             const QByteArray folder = std::move(folders.back());
@@ -260,8 +311,12 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
                     continue;
                 }
                 add(child, true);
-                if (S_ISDIR(child.st_mode) && child.st_dev == drive)
+                if (S_ISDIR(child.st_mode) && child.st_dev == drive
+                    && (!mount || mountOf(fd, name, AT_SYMLINK_NOFOLLOW) == mount)
+                    && !visited.contains(qMakePair(child.st_dev, child.st_ino))) {
+                    visited.insert(qMakePair(child.st_dev, child.st_ino));
                     folders.push_back(folder + '/' + name);
+                }
                 // Within a folder too, so a big or slow one shows it's
                 // getting somewhere.
                 if (report && clock.elapsed() >= 150) {

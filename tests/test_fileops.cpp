@@ -1,5 +1,7 @@
 #include "test_helpers.h"
 
+#include <sys/mount.h>
+
 #include <QDragLeaveEvent>
 #include <QWindow>
 
@@ -6091,6 +6093,71 @@ private slots:
 
         QVERIFY(Inspection::read(home.filePath("never")).value("missing").toBool());
         QVERIFY(Inspection::read(home.path()).value("isDir").toBool());
+    }
+
+    void inspectionCountStopsAtBindMounts()
+    {
+        // A bind mount is on the same drive as the folder holding it, and
+        // one of a folder above leads back round for ever: the count stops
+        // at it, as it does at any other mount. Binding takes privileges a
+        // test seldom has (run under `unshare -rm` it does).
+        QTemporaryDir home;
+        for (const char *folder : {"photos/loop", "photos/other", "elsewhere"})
+            QVERIFY(QDir(home.path()).mkpath(folder));
+        write(home.filePath("photos/a.jpg"), QByteArray(1000, 'x'));
+        write(home.filePath("elsewhere/b.bin"), QByteArray(500, 'x'));
+        const auto bind = [&](const QString &from, const QString &to) {
+            return ::mount(QFile::encodeName(from).constData(), QFile::encodeName(to).constData(), nullptr,
+                           MS_BIND, nullptr) == 0;
+        };
+        if (!bind(home.path(), home.filePath("photos/loop")))
+            QSKIP("Can't bind mount here; run under unshare -rm.");
+        const auto unbind = qScopeGuard([&] {
+            ::umount2(QFile::encodeName(home.filePath("photos/other")).constData(), MNT_DETACH);
+            ::umount2(QFile::encodeName(home.filePath("photos/loop")).constData(), MNT_DETACH);
+        });
+        QVERIFY(bind(home.filePath("elsewhere"), home.filePath("photos/other")));
+        std::atomic<bool> go = false;
+        const Inspection::Totals totals = Inspection::measure({home.filePath("photos")}, go);
+        QCOMPARE(totals.bytes, qint64(1000));
+        QCOMPARE(totals.files, qint64(1));
+    }
+
+    void inspectionRereadsPermissionsOffTheWindow()
+    {
+        QTemporaryDir home;
+        const QString file = home.filePath("notes.txt");
+        write(file, "hello");
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0644) == 0);
+        // Only the permissions and owner, nothing that reads the file.
+        const QVariantMap mode = Inspection::readMode(file);
+        QCOMPARE(mode.value("octal").toString(), QString("0644"));
+        QCOMPARE(mode.value("permissions").toString(), QString("rw-r--r--"));
+        QVERIFY(mode.value("yours").toBool());
+        QVERIFY(!mode.contains("mime") && !mode.contains("size"));
+        QVERIFY(Inspection::readMode(home.filePath("never")).isEmpty());
+
+        // Changed, it's read again off the window, and the rest stays.
+        Inspection inspection;
+        inspection.setPaths({file});
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), QString("0644"));
+        const QString mime = inspection.facts().value("mime").toString();
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0600) == 0);
+        QSignalSpy changed(&inspection, &Inspection::factsChanged);
+        inspection.rereadMode();
+        QCOMPARE(inspection.facts().value("octal").toString(), QString("0644"));
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), QString("0600"));
+        QCOMPARE(inspection.facts().value("mime").toString(), mime);
+        // Another item by then: the late answer is dropped.
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0640) == 0);
+        inspection.rereadMode();
+        const QString other = home.filePath("other.txt");
+        write(other, "x");
+        inspection.setPaths({other});
+        const QString own = Inspection::readMode(other).value("octal").toString();
+        QTRY_COMPARE(inspection.facts().value("octal").toString(), own);
+        QTest::qWait(200);
+        QCOMPARE(inspection.facts().value("octal").toString(), own);
     }
 
     void fileOpsFolderCopyReportsByteProgress()
