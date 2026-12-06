@@ -6121,6 +6121,14 @@ private slots:
         const Inspection::Totals totals = Inspection::measure({home.filePath("photos")}, go);
         QCOMPARE(totals.bytes, qint64(1000));
         QCOMPARE(totals.files, qint64(1));
+        // A file picked inside a bind mount, with the folder it's mounted
+        // in: the folder's count doesn't reach it, so it's counted itself.
+        const Inspection::Totals picked = Inspection::measure({home.filePath("photos"), home.filePath("photos/other/b.bin")}, go);
+        QCOMPARE(picked.bytes, qint64(1500));
+        QCOMPARE(picked.files, qint64(2));
+        // And one picked inside a plain folder of it is still counted once.
+        const Inspection::Totals inner = Inspection::measure({home.filePath("photos"), home.filePath("photos/a.jpg")}, go);
+        QCOMPARE(inner.bytes, qint64(1000));
     }
 
     void inspectionRereadsPermissionsOffTheWindow()

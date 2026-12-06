@@ -18,6 +18,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <optional>
 #include <vector>
@@ -167,6 +168,7 @@ void Inspection::rereadMode() {
                 m_facts.remove(key);
         }
         emit factsChanged();
+        emit modeReread();
     });
     // A thread of its own, as the count has: one stuck on a mount that
     // stopped answering holds up nothing else.
@@ -177,6 +179,27 @@ void Inspection::rereadMode() {
     }();
     watcher->setFuture(QtConcurrent::run(modes, &Inspection::readMode, path));
 }
+
+namespace {
+// Where an item is: its drive, and the mount it's on (0 where the kernel
+// doesn't say, before Linux 5.8). An item that can't be read where it
+// leads is placed by itself, as a link that leads nowhere is.
+struct Place {
+    dev_t drive = 0;
+    quint64 mount = 0;
+    bool operator==(const Place &other) const { return drive == other.drive && mount == other.mount; }
+    bool operator!=(const Place &other) const { return !(*this == other); }
+};
+
+std::optional<Place> placeOf(int dirfd, const char *name, int flags) {
+    struct statx sx{};
+    if (::statx(dirfd, name, flags, STATX_MNT_ID, &sx) != 0
+        && (flags & AT_SYMLINK_NOFOLLOW || ::statx(dirfd, name, flags | AT_SYMLINK_NOFOLLOW, STATX_MNT_ID, &sx) != 0))
+        return std::nullopt;
+    return Place{dev_t(makedev(sx.stx_dev_major, sx.stx_dev_minor)),
+                 sx.stx_mask & STATX_MNT_ID ? quint64(sx.stx_mnt_id) : 0};
+}
+} // namespace
 
 Inspection::Totals Inspection::measure(const QStringList &paths, const std::atomic<bool> &stop,
                                        const std::function<void(const Totals &)> &report) {
@@ -218,19 +241,20 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         where.append(real.isEmpty() ? QFileInfo(path).absoluteFilePath() : real);
         asked.insert(where.last());
     }
-    // Each folder's drive, read once however many items are in it.
-    QHash<QString, dev_t> drives;
-    const auto driveOf = [&](const QString &folder) -> std::optional<dev_t> {
+    // Each folder's drive and the mount it's on, read once however many
+    // items are in it: a bind mount is on the drive of the folder it's in,
+    // and the count stops at it all the same, so neither is crossed here.
+    QHash<QString, Place> drives;
+    const auto driveOf = [&](const QString &folder) -> std::optional<Place> {
         const auto known = drives.constFind(folder);
         if (known != drives.cend())
             return *known;
         // A link that leads nowhere is on the drive it's written on.
         const QByteArray encoded = QFile::encodeName(folder);
-        struct stat st{};
-        if (::stat(encoded.constData(), &st) != 0 && ::lstat(encoded.constData(), &st) != 0)
-            return std::nullopt;
-        drives.insert(folder, st.st_dev);
-        return st.st_dev;
+        const std::optional<Place> place = placeOf(AT_FDCWD, encoded.constData(), 0);
+        if (place)
+            drives.insert(folder, *place);
+        return place;
     };
     QStringList tops;
     QSet<QString> taken;
@@ -246,7 +270,7 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         // through the rest to it.
         bool reached = false;
         QString folder = where[i];
-        const std::optional<dev_t> drive = driveOf(QFileInfo(folder).path());
+        const std::optional<Place> drive = driveOf(QFileInfo(folder).path());
         // A drive's own top folder is listed in the folder it's mounted
         // on, but a count there doesn't go into it.
         const bool mounted = driveOf(folder) != drive;
@@ -281,13 +305,8 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         // so the drive alone doesn't stop the count at it; the mount it's
         // on does. And each folder once: a bind mount of a folder above
         // would lead back into it again and again.
-        const auto mountOf = [](int dirfd, const char *name, int flags) -> std::optional<quint64> {
-            struct statx sx{};
-            if (::statx(dirfd, name, flags, STATX_MNT_ID, &sx) != 0 || !(sx.stx_mask & STATX_MNT_ID))
-                return std::nullopt;
-            return quint64(sx.stx_mnt_id);
-        };
-        const std::optional<quint64> mount = mountOf(AT_FDCWD, top.constData(), 0);
+        const std::optional<Place> start = placeOf(AT_FDCWD, top.constData(), 0);
+        const quint64 mount = start ? start->mount : 0;
         QSet<QPair<dev_t, ino_t>> visited{qMakePair(st.st_dev, st.st_ino)};
         std::vector<QByteArray> folders{top};
         while (!folders.empty() && !stop) {
@@ -312,7 +331,10 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
                 }
                 add(child, true);
                 if (S_ISDIR(child.st_mode) && child.st_dev == drive
-                    && (!mount || mountOf(fd, name, AT_SYMLINK_NOFOLLOW) == mount)
+                    && (!mount || [&] {
+                           const std::optional<Place> place = placeOf(fd, name, AT_SYMLINK_NOFOLLOW);
+                           return place && place->mount == mount;
+                       }())
                     && !visited.contains(qMakePair(child.st_dev, child.st_ino))) {
                     visited.insert(qMakePair(child.st_dev, child.st_ino));
                     folders.push_back(folder + '/' + name);
