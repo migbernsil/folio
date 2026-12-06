@@ -247,15 +247,18 @@ void Places::setHomeOpen(bool open) {
         return;
     m_homeOpen = open;
     emit homeOpenChanged();
-    // Kept for the next time Folio opens; failing that, it's only this time.
+    // Kept for the next time Folio opens; failing that, it's only this
+    // time, and said.
+    bool saved = true;
     if (open) {
-        QFile::remove(foldedPath());
+        saved = QFile::remove(foldedPath()) || !QFileInfo::exists(foldedPath());
     } else {
         QDir().mkpath(QFileInfo(foldedPath()).absolutePath());
         QFile marker(foldedPath());
-        if (!marker.open(QIODevice::WriteOnly))
-            emit failed(tr("Couldn't save that Home is folded to %1.").arg(foldedPath()));
+        saved = marker.open(QIODevice::WriteOnly);
     }
+    if (!saved)
+        emit failed(tr("Couldn't save whether Home is folded, in %1.").arg(foldedPath()));
 }
 
 // A JSON array of names, so a name with any character in it (a newline

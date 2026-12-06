@@ -141,10 +141,21 @@ Rectangle {
     // Home's label folds and unfolds as a tree's branch does: toward the
     // files opens it, back folds it. Anywhere else, toward the files goes
     // there.
+    // The keyboard stays on the row it was on, wherever the folders coming
+    // or going move it; on one of those folders, it goes to the label.
     function fold(open) {
+        if (open === homeOpen)
+            return
+        const folders = places.places.length
+        let at = cursor
+        if (open && at >= homeAt)
+            at += folders
+        else if (!open && at >= homeAt + folders)
+            at -= folders
+        else if (!open && at > homeLabelAt)
+            at = homeLabelAt
         places.homeOpen = open
-        if (!open && cursor > homeLabelAt && cursor < homeAt + places.places.length)
-            cursor = homeLabelAt
+        cursor = at
     }
     function forward() {
         if (cursor === homeLabelAt && !homeOpen)

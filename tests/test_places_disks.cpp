@@ -933,6 +933,32 @@ private slots:
         QTest::keyClick(quickWindow, Qt::Key_Right);
         QTRY_COMPARE(backend.path(), home.path());
         QVERIFY(places->homeOpen());
+
+        // On a row below Home, the keyboard stays on that row when the
+        // chevron folds the folders away and brings them back.
+        const auto keyedPath = [&] {
+            return sidebar->property("rows").toList().value(sidebar->property("cursor").toInt()).toMap().value("path").toString();
+        };
+        sidebar->setProperty("cursor", sidebar->property("viewsAt").toInt());
+        const QString recents = keyedPath();
+        QVERIFY(!recents.isEmpty());
+        click(chevron);
+        QTRY_VERIFY(!places->homeOpen());
+        QCOMPARE(keyedPath(), recents);
+        click(chevron);
+        QTRY_VERIFY(places->homeOpen());
+        QCOMPARE(keyedPath(), recents);
+
+        // Unfolding that can't be kept for next time is said, as folding is.
+        QSignalSpy failed(places.get(), &Places::failed);
+        places->setHomeOpen(false);
+        QCOMPARE(failed.count(), 0);
+        const QString settings = home.filePath(".config/folio");
+        QVERIFY(QFile::setPermissions(settings, QFile::ReadOwner | QFile::ExeOwner));
+        places->setHomeOpen(true);
+        QFile::setPermissions(settings, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(failed.first().first().toString().contains("Home is folded"));
     }
 
     void sidebarReordersPinsWithMouseAndKeyboard()
