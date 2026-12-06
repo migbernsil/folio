@@ -795,24 +795,47 @@ private slots:
             struct stat st;
             return ::lstat(QFile::encodeName(path).constData(), &st) == 0 ? int(st.st_mode & 07777) : -1;
         };
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0600) == 0);
         FileOps ops;
         QSignalSpy changed(&ops, &FileOps::modesChanged);
+        QSignalSpy set(&ops, &FileOps::modeSet);
 
-        QCOMPARE(ops.setMode(file, 0640), QString());
-        QCOMPARE(mode(file), 0640);
-        QCOMPARE(changed.count(), 1);
+        // One bit at a time, each on the mode left by the one before: asked
+        // for quickly one after another, none undoes another.
+        ops.setModeBit(file, 040, true);
+        ops.setModeBit(file, 004, true);
+        ops.setModeBit(file, 0200, false);
+        QTRY_COMPARE(set.count(), 3);
+        QCOMPARE(mode(file), 0444);
+        QCOMPARE(set.last().at(2).toString(), QString());
+        QCOMPARE(set.last().at(3).toInt(), 0444);
+        // Numbered in the order asked, and answered in it.
+        QCOMPARE(set.at(1).at(0).toInt(), set.at(0).at(0).toInt() + 1);
+        QCOMPARE(set.at(2).at(0).toInt(), set.at(1).at(0).toInt() + 1);
+        QCOMPARE(changed.count(), 3);
         QCOMPARE(changed.first().first().toStringList(), QStringList{file});
 
         // Only the nine bits for who may do what: a folder's setgid stays.
         QVERIFY(::chmod(QFile::encodeName(folder).constData(), 02755) == 0);
-        QCOMPARE(ops.setMode(folder, 0700 | 04000), QString());
-        QCOMPARE(mode(folder), 02700);
+        QCOMPARE(FileOps::changeModeBit(folder, 0020, true).mode, 02775);
+        QCOMPARE(mode(folder), 02775);
+        QVERIFY(!FileOps::changeModeBit(folder, 04000, false).problem.isEmpty());
+        QVERIFY(!FileOps::changeModeBit(folder, 0030, false).problem.isEmpty());
+        QCOMPARE(mode(folder), 02775);
 
         // Never through a link, so its target is left as it was.
-        QVERIFY(!ops.setMode(link, 0777).isEmpty());
-        QCOMPARE(mode(file), 0640);
-        QVERIFY(!ops.setMode(dir.filePath("gone"), 0600).isEmpty());
-        QCOMPARE(changed.count(), 2);
+        const FileOps::ModeChange viaLink = FileOps::changeModeBit(link, 0002, true);
+        QVERIFY(!viaLink.problem.isEmpty());
+        QCOMPARE(mode(file), 0444);
+        const FileOps::ModeChange gone = FileOps::changeModeBit(dir.filePath("gone"), 0400, true);
+        QVERIFY(!gone.problem.isEmpty());
+        QCOMPARE(gone.mode, -1);
+        // Turned down, it says why and what the item has now.
+        const int ticket = ops.setModeBit(link, 0002, true);
+        QTRY_COMPARE(set.count(), 4);
+        QCOMPARE(set.last().at(0).toInt(), ticket);
+        QVERIFY(!set.last().at(2).toString().isEmpty());
+        QCOMPARE(changed.count(), 3);
     }
 
     void fileOpsAllAppsListsLaunchableFileHandlers()

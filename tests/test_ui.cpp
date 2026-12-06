@@ -2247,6 +2247,17 @@ private slots:
         QTRY_COMPARE(permissions(), QString("rwx r-x r--  (0754)"));
         QCOMPARE(ticked(), QString("xxxx-xx--"));
         QCOMPARE(dialog->property("facts").toMap().value("kind").toString(), QString("text"));
+        // Two at once, before either is read back: both stay.
+        for (const char *box : {"access4", "access7"}) {
+            QQuickItem *item = drawn(dialog, box);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(QPointF(9, item->height() / 2)).toPoint());
+        }
+        QCOMPARE(ticked(), QString("xxxxxxxx-"));
+        QTRY_COMPARE(permissions(), QString("rwx rwx rw-  (0776)"));
+        QCOMPARE(ticked(), QString("xxxxxxxx-"));
+        QCOMPARE(QFileInfo(home.filePath("work/plan.md")).permissions() & (QFileDevice::WriteGroup | QFileDevice::WriteOther),
+                 QFileDevice::WriteGroup | QFileDevice::WriteOther);
         QTest::keyClick(window, Qt::Key_Escape);
         QVERIFY(!dialog->isVisible());
 

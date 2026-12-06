@@ -60,6 +60,8 @@ signals:
     void pathsChanged();
     void factsChanged();
     void measuringChanged();
+    // What rereadMode read is in `facts`.
+    void modeReread();
 
 private:
     void setMeasuring(bool measuring);

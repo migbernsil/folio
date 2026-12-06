@@ -25,26 +25,63 @@ FolioDialog {
     onScrimClicked: close()
 
     function open(targets) {
+        firstChange = -1
+        lastChange = -1
+        shownMode = undefined
+        modeProblem = ""
         paths = targets
         closeButton.forceActiveFocus()
     }
-    function close() { paths = []; showAccess = false; modeProblem = "" }
+    function close() { paths = []; showAccess = false; modeProblem = ""; firstChange = -1; lastChange = -1; shownMode = undefined }
     // Who may do what, opened from the permissions' line.
     property bool showAccess: false
     property string modeProblem
     // One's own file or folder, not a link: its permissions can be changed.
     readonly property bool canChangeMode: one && facts.yours === true && facts.isLink !== true
                                           && facts.mode !== undefined
+    // The permissions as the boxes show them: as changed, while the changes
+    // are under way, otherwise as read.
+    property var shownMode: undefined
+    readonly property var mode: shownMode !== undefined ? shownMode : facts.mode
+    // The numbers of the first and last of the changes asked for here and
+    // not yet made (-1 when none). Each switches one bit on the item's mode
+    // as it is then, so quick ones never undo each other; they're made in
+    // the order asked, so the last one made means all are, and one asked
+    // for before the dialog was opened again isn't counted.
+    property int firstChange: -1
+    property int lastChange: -1
     function setBit(bit, on) {
-        const mode = on ? (facts.mode | bit) : (facts.mode & ~bit)
-        modeProblem = fileOps.setMode(paths[0], mode)
-        inspection.rereadMode()
+        shownMode = on ? (mode | bit) : (mode & ~bit)
+        modeProblem = ""
+        lastChange = fileOps.setModeBit(paths[0], bit, on)
+        if (firstChange < 0)
+            firstChange = lastChange
+    }
+    Connections {
+        target: fileOps
+        function onModeSet(ticket, path, problem, mode) {
+            if (dialog.firstChange < 0 || ticket < dialog.firstChange || ticket > dialog.lastChange)
+                return
+            if (problem)
+                dialog.modeProblem = problem
+            // The last one in: the boxes show what the item has now, until
+            // the rest of what's said about who may use it is read again.
+            if (ticket === dialog.lastChange) {
+                dialog.firstChange = -1
+                dialog.lastChange = -1
+                dialog.shownMode = mode >= 0 ? mode : undefined
+                inspection.rereadMode()
+            }
+        }
     }
     function homeless(path) { return path.startsWith(places.home + "/") ? "~" + path.slice(places.home.length) : path }
 
     Inspection {
         id: inspection
         paths: dialog.paths
+        // Read again with nothing more asked for since: the boxes follow
+        // what's read from here on, whoever changed it last.
+        onModeReread: if (dialog.firstChange < 0) dialog.shownMode = undefined
     }
 
     Keys.onEscapePressed: dialog.close()
@@ -273,8 +310,13 @@ FolioDialog {
                             text: index % 3 === 0 ? (dialog.isDir ? qsTr("List") : qsTr("Read"))
                                 : index % 3 === 1 ? qsTr("Write")
                                 : (dialog.isDir ? qsTr("Access") : qsTr("Run"))
-                            checked: ((dialog.facts.mode || 0) & bit) !== 0
-                            onToggled: dialog.setBit(bit, checked)
+                            checked: ((dialog.mode || 0) & bit) !== 0
+                            // Bound again, as a click sets it outright: one
+                            // that couldn't be made shows as it was.
+                            onToggled: {
+                                dialog.setBit(bit, checked)
+                                checked = Qt.binding(() => ((dialog.mode || 0) & bit) !== 0)
+                            }
                             Keys.onUpPressed: (index < 3 ? accessButton : boxes.itemAt(index - 3)).forceActiveFocus(Qt.TabFocusReason)
                             Keys.onDownPressed: (index >= 6 ? closeButton : boxes.itemAt(index + 3)).forceActiveFocus(Qt.TabFocusReason)
                             // Left and right as they're drawn: mirrored, the first box is on the right.

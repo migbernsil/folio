@@ -1578,9 +1578,12 @@ void FileOps::setExecutable(const QStringList &paths, bool on) {
                         .arg(QLocale().createSeparatedList(failures)));
 }
 
-QString FileOps::setMode(const QString &path, int mode) {
-    if (!idle())
-        return tr("Wait for the files being copied to finish.");
+FileOps::ModeChange FileOps::changeModeBit(const QString &path, int bit, bool on) {
+    ModeChange change;
+    if (bit <= 0 || (bit & ~0777) || (bit & (bit - 1))) {
+        change.problem = tr("Only who may read, write and run can be changed.");
+        return change;
+    }
     // Looked at and changed through one handle, as Make Executable does, so
     // a link put in its place can't send the change elsewhere.
     const int fd = ::open(QFile::encodeName(path).constData(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
@@ -1589,20 +1592,53 @@ QString FileOps::setMode(const QString &path, int mode) {
         const int why = errno;
         if (fd >= 0)
             ::close(fd);
-        return QString::fromLocal8Bit(strerror(why));
+        change.problem = QString::fromLocal8Bit(strerror(why));
+        return change;
     }
+    change.mode = int(st.st_mode & 07777);
     if ((!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) || st.st_uid != ::geteuid()) {
         ::close(fd);
-        return tr("Only the owner can change permissions.");
+        change.problem = tr("Only the owner can change permissions.");
+        return change;
     }
-    const mode_t next = (st.st_mode & 07000) | (mode_t(mode) & 0777);
-    const bool done = ::chmod(("/proc/self/fd/" + QByteArray::number(fd)).constData(), next) == 0;
+    const mode_t next = on ? (st.st_mode | mode_t(bit)) : (st.st_mode & ~mode_t(bit));
+    const bool done = ::chmod(("/proc/self/fd/" + QByteArray::number(fd)).constData(), next & 07777) == 0;
     const int why = errno;
     ::close(fd);
-    if (!done)
-        return QString::fromLocal8Bit(strerror(why));
-    emit modesChanged({path});
-    return {};
+    if (done)
+        change.mode = int(next & 07777);
+    else
+        change.problem = QString::fromLocal8Bit(strerror(why));
+    return change;
+}
+
+int FileOps::setModeBit(const QString &path, int bit, bool on) {
+    const int ticket = ++m_modeTicket;
+    // Said once the caller has the number, as any other answer is.
+    if (!idle()) {
+        QMetaObject::invokeMethod(this, [this, ticket, path] {
+            emit modeSet(ticket, path, tr("Wait for the files being copied to finish."), -1);
+        }, Qt::QueuedConnection);
+        return ticket;
+    }
+    // A thread of its own, one change at a time: each works on the mode the
+    // one before left, and one stuck on a mount that stopped answering
+    // holds up nothing else.
+    static QThreadPool *const modes = [] {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(1);
+        return pool;
+    }();
+    auto *watcher = new QFutureWatcher<ModeChange>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, ticket, path] {
+        watcher->deleteLater();
+        const ModeChange change = watcher->result();
+        if (change.problem.isEmpty())
+            emit modesChanged({path});
+        emit modeSet(ticket, path, change.problem, change.mode);
+    });
+    watcher->setFuture(QtConcurrent::run(modes, &FileOps::changeModeBit, path, bit, on));
+    return ticket;
 }
 
 bool FileOps::isExtractableName(const QString &path) {

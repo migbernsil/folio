@@ -152,10 +152,21 @@ public:
     Q_INVOKABLE bool executable(const QStringList &paths) const;
     Q_INVOKABLE void setExecutable(const QStringList &paths, bool on);
     // Who may read, write and run (or list and go into) a file or folder of
-    // one's own: the low nine bits of `mode` replace its own, the setuid,
-    // setgid and sticky bits stay as they are. Never a link, nor someone
-    // else's. Empty, or why it couldn't.
-    Q_INVOKABLE QString setMode(const QString &path, int mode);
+    // one's own: one of the nine bits for that, `bit`, switched on or off on
+    // the mode it has then, so changes made one after another all stay, the
+    // setuid, setgid and sticky bits with them. Never a link, nor someone
+    // else's. Off the UI thread, one change at a time, in the order asked:
+    // modeSet says how each went, by the number this gives it, which grows
+    // with each one asked for.
+    Q_INVOKABLE int setModeBit(const QString &path, int bit, bool on);
+    // What setModeBit does, there and then: why it couldn't (empty when it
+    // could), and the mode the item has after (-1 when unknown). Static,
+    // for tests.
+    struct ModeChange {
+        QString problem;
+        int mode = -1;
+    };
+    static ModeChange changeModeBit(const QString &path, int bit, bool on);
 
     Q_INVOKABLE void trash(const QStringList &paths);
 
@@ -351,6 +362,9 @@ signals:
     void asked();
     // Files whose permissions setExecutable changed.
     void modesChanged(const QStringList &paths);
+    // How setModeBit's change `ticket` went: why it couldn't (empty when it
+    // could), and the item's mode now (-1 when unknown).
+    void modeSet(int ticket, const QString &path, const QString &problem, int mode);
     void notice(const QString &notice);
     // A notification about this work was clicked: its window comes forward.
     void activateRequested();
@@ -424,6 +438,8 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    // The number of the last change setModeBit was asked for.
+    int m_modeTicket = 0;
     void startTransfer(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard,
                        const QHash<QString, Choice> &choices = {}, bool duplicating = false);
     // Remembers a change for undo, forgetting what was undone before it.
