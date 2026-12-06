@@ -30,9 +30,14 @@ class FolderModel : public QAbstractListModel, public QQmlParserStatus {
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool showHidden READ showHidden WRITE setShowHidden NOTIFY showHiddenChanged)
     Q_PROPERTY(QString sortMode READ sortMode WRITE setSortMode NOTIFY sortModeChanged)
+    Q_PROPERTY(bool foldersFirst READ foldersFirst WRITE setFoldersFirst NOTIFY foldersFirstChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     // Set, the folder lists what matches it here and in every folder below.
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    // Set, the folder lists only its own items whose names contain it
+    // (ignoring case), as typed over the view. Unlike a query it looks no
+    // deeper and reads nothing again: it narrows what's already listed.
+    Q_PROPERTY(QString narrow READ narrow WRITE setNarrow NOTIFY narrowChanged)
     // The items a plugin's view lists, as Plugins::views gives them.
     Q_PROPERTY(QVariantList items READ items WRITE setItems NOTIFY itemsChanged)
     // A file chooser's filter: only files that fit it are listed (see fits()).
@@ -95,10 +100,17 @@ public:
     void setShowHidden(bool show);
     QString sortMode() const { return m_sort; }
     void setSortMode(const QString &sort);
-    // Goes to `path` already in `sort`, listing it once.
-    void setPath(const QString &path, const QString &sort);
+    bool foldersFirst() const { return m_foldersFirst; }
+    void setFoldersFirst(bool foldersFirst);
+    // Goes to `path` already in `sort` and `foldersFirst`, listing it once.
+    void setPath(const QString &path, const QString &sort, bool foldersFirst);
     QString query() const { return m_query; }
     void setQuery(const QString &query);
+    QString narrow() const { return m_narrow; }
+    void setNarrow(const QString &narrow);
+    // Whether a key's text starts narrowing: one letter or digit, in any
+    // script (QML's regular expressions don't know Unicode's categories).
+    Q_INVOKABLE static bool startsNarrowing(const QString &text);
     QVariantList items() const { return m_items; }
     void setItems(const QVariantList &items);
     QStringList filter() const { return m_filter; }
@@ -108,6 +120,7 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
     // By path, for Recents, where two files from different folders can
@@ -150,7 +163,8 @@ public:
     // started with, because the default locale may only be read on the
     // thread that sets it.
     static QVector<Entry> list(const QString &path, bool showHidden, const QString &sort, QString *error,
-                               const std::function<bool()> &stop = {}, const QLocale &locale = QLocale());
+                               const std::function<bool()> &stop = {}, const QLocale &locale = QLocale(),
+                               bool foldersFirst = false);
     static Entry entryFor(const QFileInfo &info, const QMimeDatabase &mimes);
     // An entry as QML reads it, by the names of its fields.
     static QVariantMap toMap(const Entry &entry);
@@ -161,12 +175,21 @@ public:
     // it's -1 (unknown).
     static int itemCount(const QString &folder, bool showHidden, const std::function<bool()> &stop = {});
     static QStringList sortModes();
-    static void sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale = QLocale());
+    static void sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale = QLocale(),
+                            bool foldersFirst = false);
     // The order sortEntries() sorts by: whether `a` comes before `b`.
-    static std::function<bool(const Entry &, const Entry &)> before(const QString &sort, const QLocale &locale = QLocale());
+    static std::function<bool(const Entry &, const Entry &)> before(const QString &sort, const QLocale &locale = QLocale(),
+                                                                    bool foldersFirst = false);
     // The Recents view: a path that isn't a folder, listing recently used files.
     static QString recentPath() { return QStringLiteral("recent:"); }
     static QString recentFile();
+    // Record a file Folio successfully opened, in the app-owned Recents list.
+    static bool recordRecent(const QString &path);
+    // Same, queued off the UI thread and canceled if clearRecent() runs first.
+    static void recordRecentAsync(const QString &path);
+    // Clear only Folio's own list, leaving the shared desktop history intact.
+    static bool clearRecent(const QString &path = {});
+    static void clearRecentAsync(QObject *context, const std::function<void(bool)> &done);
     static QVector<Entry> listRecent(const QString &xbel, bool showHidden, int limit = 200,
                                      const std::function<bool()> &stop = {});
     // A plugin's view: plugin:<id>, listing `items` in the plugin's order,
@@ -179,7 +202,8 @@ public:
     static bool isTrash(const QString &path);
     static QVector<Entry> listTrash(const QStringList &trashDirs, const QString &query, bool showHidden,
                                     const QString &sort, const std::function<bool()> &stop = {}, int limit = 1000,
-                                    const QLocale &locale = QLocale(), const QStringList &filter = {});
+                                    const QLocale &locale = QLocale(), const QStringList &filter = {},
+                                    bool foldersFirst = false);
     // Recents and plugins' views: lists of their own, not folders.
     static bool isView(const QString &path) { return path == recentPath() || isPluginView(path); }
     static QString kindForMime(const QString &mime, const QString &extension = {});
@@ -197,6 +221,9 @@ public:
     // inherits) when the pattern has a slash, else a glob for its name,
     // ignoring case. An empty filter fits everything.
     static bool fits(const QStringList &filter, const Entry &entry);
+    // The folder's own items (not those of folders opened under them) whose
+    // names match `narrow` as a search's do; an empty `narrow` keeps them all.
+    static QVector<Entry> narrowed(const QVector<Entry> &entries, const QString &narrow);
     // The type of a file its extension could not name, from what it holds: this opens the file, so never on the UI thread.
     static QString typeByContent(const QString &path, const QString &mime);
     // Everything under `root` whose name contains `query` (ignoring case),
@@ -209,7 +236,8 @@ public:
     static QVector<Entry> search(const QString &root, const QString &query, bool showHidden, const QString &sort,
                                  const std::function<bool()> &stop = {}, int limit = 1000,
                                  const QLocale &locale = QLocale(), const QStringList &filter = {},
-                                 const std::function<void(const QVector<Entry> &)> &found = {});
+                                 const std::function<void(const QVector<Entry> &)> &found = {},
+                                 bool foldersFirst = false);
 
 signals:
     void pathChanged();
@@ -218,7 +246,9 @@ signals:
     void errorChanged();
     void showHiddenChanged();
     void sortModeChanged();
+    void foldersFirstChanged();
     void queryChanged();
+    void narrowChanged();
     void itemsChanged();
     void filterChanged();
     void selectionChanged();
@@ -243,7 +273,7 @@ private:
     void remember();
     static bool sameListing(const QVector<Entry> &a, const QVector<Entry> &b);
     void setError(const QString &error);
-    void countFolders(quint64 generation);
+    void countFolders(quint64 generation, bool again = false);
 
     QString m_path;
     QVector<Entry> m_entries;
@@ -270,7 +300,11 @@ private:
     QString m_error;
     bool m_showHidden = false;
     QString m_sort = "name";
+    bool m_foldersFirst = false;
     QString m_query;
+    QString m_narrow;
+    // Everything listed, while `m_narrow` shows only part of it.
+    QVector<Entry> m_listed;
     QVariantList m_items;
     QStringList m_filter;
     quint64 m_generation = 0;
@@ -278,6 +312,12 @@ private:
     // search and folder counts, so work that's been overtaken (more typing,
     // another folder, the model gone) stops early.
     std::shared_ptr<std::atomic<quint64>> m_latest = std::make_shared<std::atomic<quint64>>(0);
+    // The newest folder count's generation, shared with the background count
+    // so a newer recount or navigation cancels an in-flight count at once.
+    quint64 m_countGeneration = 0;
+    std::shared_ptr<std::atomic<quint64>> m_latestCount = std::make_shared<std::atomic<quint64>>(0);
+    // Whether a full recount is deferred (requested while loading) or under way.
+    bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QTimer m_staleClear;

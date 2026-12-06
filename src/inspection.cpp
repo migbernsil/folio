@@ -1,5 +1,7 @@
 #include "inspection.h"
 
+#include "foldermodel.h"
+
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
@@ -96,11 +98,15 @@ QVariantMap Inspection::read(const QString &path) {
     facts.insert("mime", facts.value("brokenLink").toBool() ? QStringLiteral("inode/symlink")
                          : isDir ? QStringLiteral("inode/directory")
                                  : QMimeDatabase().mimeTypeForFile(path).name());
+    // Its kind, for the icon the folder's views give it.
+    facts.insert("kind", isDir ? QStringLiteral("folder")
+                               : FolderModel::kindForMime(facts.value("mime").toString(), info.suffix().toLower()));
     if (!isDir)
         facts.insert("size", qint64(stx.stx_size));
     if (stx.stx_mask & STATX_MODE) {
         facts.insert("permissions", symbolic(stx.stx_mode));
         facts.insert("octal", octal(stx.stx_mode));
+        facts.insert("mode", int(stx.stx_mode & 07777));
     }
     if (stx.stx_mask & STATX_UID)
         facts.insert("owner", userName(stx.stx_uid));
@@ -112,9 +118,25 @@ QVariantMap Inspection::read(const QString &path) {
         facts.insert("modified", stamp(stx.stx_mtime));
     if (stx.stx_mask & STATX_ATIME)
         facts.insert("accessed", stamp(stx.stx_atime));
-    // Whether the files in it, or it, could be changed by whoever's looking.
+    // Whether the files in it, or it, could be changed by whoever's looking,
+    // and who may use it, by whoever owns it.
     facts.insert("writable", ::access(encoded.constData(), W_OK) == 0);
+    if (stx.stx_mask & STATX_UID)
+        facts.insert("yours", stx.stx_uid == ::geteuid());
     return facts;
+}
+
+void Inspection::rereadMode() {
+    if (m_paths.size() != 1)
+        return;
+    const QVariantMap now = read(m_paths.first());
+    for (const char *key : {"mode", "permissions", "octal", "owner", "group", "yours"}) {
+        if (now.contains(key))
+            m_facts.insert(key, now.value(key));
+        else
+            m_facts.remove(key);
+    }
+    emit factsChanged();
 }
 
 Inspection::Totals Inspection::measure(const QStringList &paths, const std::atomic<bool> &stop,

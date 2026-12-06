@@ -21,8 +21,6 @@
   "%1 has no record of where it came from.": "%1 ไม่มีบันทึกที่มา",
   "%1 is already under Home.": "%1 อยู่ในบ้านแล้ว",
   "%1 is ejected and safe to remove.": "%1 ถูกนำออกแล้ว ถอดออกได้อย่างปลอดภัย",
-  "%1 is in use and can't be ejected.": "%1 กำลังใช้งานอยู่และนำออกไม่ได้",
-  "%1 is in use and can't be unmounted.": "%1 กำลังใช้งานอยู่และเลิกเมาท์ไม่ได้",
   "%1 is no longer there.": "%1 ไม่อยู่แล้ว",
   "%1 isn't a folder.": "%1 ไม่ใช่โฟลเดอร์",
   "%1 keeps at most %2 characters of a drive's name.": "%1 เก็บชื่อไดรฟ์ได้สูงสุด %2 อักขระ",
@@ -46,6 +44,7 @@
   "Add or remove one": "เพิ่มหรือเอาออกหนึ่งรายการ",
   "Add the exported folder, as in nfs://%1/export.": "เพิ่มโฟลเดอร์ที่ส่งออก เช่น nfs://%1/export",
   "Archive": "เก็บถาวร",
+  "Back": "ย้อนกลับ",
   "Back / ahead 5 seconds": "ย้อนกลับ / ไปข้างหน้า 5 วินาที",
   "Back / forward": "ย้อนกลับ / ไปข้างหน้า",
   "Bigger, smaller or normal tiles and rows": "ไทล์และแถวที่ใหญ่กว่า เล็กกว่า หรือขนาดปกติ",
@@ -70,9 +69,11 @@
   "Cancel": "ยกเลิก",
   "Check the server": "ตรวจสอบเซิร์ฟเวอร์",
   "Choose": "เลือก",
+  "Clear Recents": "ล้างรายการล่าสุด",
+  "Clear queue": "ล้างคิว",
+  "Clear what waits behind it": "ล้างรายการที่รออยู่ต่อจากนี้",
   "Close": "ปิด",
   "Close the right pane": "ปิดบานหน้าต่างด้านขวา",
-  "Close the window": "ปิดหน้าต่าง",
   "Close this pane": "ปิดบานนี้",
   "Columns, list or grid": "คอลัมน์ รายการ หรือตาราง",
   "Compress": "บีบอัด",
@@ -87,12 +88,21 @@
   "Connecting to %1…": "กำลังเชื่อมต่อไปยัง %1…",
   "Copied %1, but couldn't remove the original.": "คัดลอก %1 แล้ว แต่ลบต้นฉบับไม่ได้",
   "Copy": "คัดลอก",
+  "Copy %1 to %2": "คัดลอก %1 ไปยัง %2",
+  "Copy %Ln items to %1": {
+    "other": "คัดลอก %Ln รายการไปยัง %1"
+  },
   "Copy Path": "คัดลอกพาธ",
   "Copy the path as text": "คัดลอกพาธเป็นข้อความ",
+  "Copy to %1": "คัดลอกไปยัง %1",
   "Copy, cut, paste": "คัดลอก ตัด วาง",
   "Copying %1: %2 of %3…": "กำลังคัดลอก %1: %2 จาก %3…",
+  "Copying %1…": "กำลังคัดลอก %1…",
   "Copying %L1 of %Ln items…": {
     "other": "กำลังคัดลอก %L1 จาก %Ln รายการ…"
+  },
+  "Copying %Ln items: %1 of %2…": {
+    "other": "กำลังคัดลอก %Ln รายการ: %1 จาก %2…"
   },
   "Copying %Ln items…": {
     "other": "กำลังคัดลอก %Ln รายการ…"
@@ -101,6 +111,7 @@
   "Could not open file": "เปิดไฟล์ไม่ได้",
   "Couldn't burn %1 to %2": "เบิร์น %1 ไปยัง %2 ไม่ได้",
   "Couldn't burn %1 to %2. %3": "เบิร์น %1 ไปยัง %2 ไม่ได้ %3",
+  "Couldn't clear Recents.": "ล้างรายการล่าสุดไม่ได้",
   "Couldn't compress: %1": "บีบอัดไม่ได้: %1",
   "Couldn't connect to %1: %2": "เชื่อมต่อไปยัง %1 ไม่ได้: %2",
   "Couldn't copy %1.": "คัดลอก %1 ไม่ได้",
@@ -117,10 +128,12 @@
   "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.": "แตกไฟล์ %1 ไม่ได้: ไฟล์เสียหาย หรือไม่ใช่ไฟล์เก็บถาวรที่ Folio อ่านได้",
   "Couldn't extract %1: it's protected by a password.": "แตกไฟล์ %1 ไม่ได้: มีรหัสผ่านป้องกันอยู่",
   "Couldn't format %1. %2": "ฟอร์แมต %1 ไม่ได้ %2",
+  "Couldn't import pins to %1.": "นำเข้าหมุดไปยัง %1 ไม่ได้.",
   "Couldn't list this archive.": "แสดงรายการไฟล์เก็บถาวรนี้ไม่ได้",
   "Couldn't make %1 executable.": "ทำให้ %1 เรียกใช้งานได้ไม่สำเร็จ",
   "Couldn't make %1 not executable.": "ทำให้ %1 เรียกใช้งานไม่ได้ไม่สำเร็จ",
   "Couldn't make %1 the default app for %2: %3": "ตั้ง %1 เป็นแอปเริ่มต้นสำหรับ %2 ไม่ได้: %3",
+  "Couldn't mount %1: %2": "เชื่อมต่อ %1 ไม่ได้: %2",
   "Couldn't move %1 to the trash to replace it: %2": "ย้าย %1 ไปถังขยะเพื่อแทนที่ไม่ได้: %2",
   "Couldn't move %1 to the trash: %2": "ย้าย %1 ไปถังขยะไม่ได้: %2",
   "Couldn't move to the trash: %1": "ย้ายไปถังขยะไม่ได้: %1",
@@ -133,6 +146,7 @@
   "Couldn't remove %1.": "ลบ %1 ไม่ได้",
   "Couldn't rename %1.": "เปลี่ยนชื่อ %1 ไม่ได้",
   "Couldn't save the hidden folders to %1.": "บันทึกโฟลเดอร์ที่ซ่อนไปยัง %1 ไม่ได้",
+  "Couldn't save the pin order to %1.": "บันทึกลำดับการปักหมุดไปยัง %1 ไม่ได้",
   "Couldn't save the pin to %1.": "บันทึกการปักหมุดไปยัง %1 ไม่ได้",
   "Couldn't start a terminal: xdg-terminal-exec isn't installed.": "เปิดเทอร์มินัลไม่ได้: ไม่ได้ติดตั้ง xdg-terminal-exec",
   "Couldn't unmount %1: %2": "เลิกเมาท์ %1 ไม่ได้: %2",
@@ -199,6 +213,8 @@
   },
   "Folder · Empty": "โฟลเดอร์ · ว่างเปล่า",
   "Folders can't be made here.": "สร้างโฟลเดอร์ที่นี่ไม่ได้",
+  "Folders first": "โฟลเดอร์ก่อน",
+  "Folders mixed in": "โฟลเดอร์ปนกับไฟล์",
   "Folio can't make that kind of drive.": "Folio สร้างไดรฟ์ประเภทนั้นไม่ได้",
   "For Linux only, keeping Linux's permissions.": "สำหรับ Linux เท่านั้น โดยคงสิทธิ์ของ Linux ไว้",
   "Format": "ฟอร์แมต",
@@ -207,6 +223,7 @@
   "Formatted %1.": "ฟอร์แมต %1 แล้ว",
   "Formatting %1…": "กำลังฟอร์แมต %1…",
   "Format…": "ฟอร์แมต…",
+  "Forward": "ไปข้างหน้า",
   "Free space": "พื้นที่ว่าง",
   "GVfs gave no local folder for the mount": "GVfs ไม่ได้ให้โฟลเดอร์ในเครื่องสำหรับการเมานต์",
   "Go home": "ไปหน้าแรก",
@@ -227,10 +244,20 @@
   "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.": "การรวมจะนำสิ่งในโฟลเดอร์นี้ไปเพิ่มในโฟลเดอร์นั้น รายการที่มีชื่อเดียวกันด้านในจะถูกแทนที่ และรายการที่ถูกแทนที่จะถูกย้ายไปถังขยะ",
   "Modified": "แก้ไขเมื่อ",
   "Mount": "เมานต์",
+  "Move %1 to %2": "ย้าย %1 ไปยัง %2",
+  "Move %Ln items to %1": {
+    "other": "ย้าย %Ln รายการไปยัง %1"
+  },
+  "Move Down": "ย้ายลง",
+  "Move Up": "ย้ายขึ้น",
+  "Move some and copy others to %1": "ย้ายบางรายการและคัดลอกที่เหลือไปยัง %1",
   "Move the selection": "เลื่อนสิ่งที่เลือก",
+  "Move to %1": "ย้ายไปยัง %1",
   "Move to the trash": "ย้ายไปถังขยะ",
+  "Move without changing the selection": "เลื่อนโดยไม่เปลี่ยนการเลือก",
   "Moved only part of %1: %2": "ย้าย %1 ได้เพียงบางส่วน: %2",
   "Moving %1: %2 of %3…": "กำลังย้าย %1: %2 จาก %3…",
+  "Moving %1…": "กำลังย้าย %1…",
   "Moving %L1 of %Ln items to the trash…": {
     "other": "กำลังย้าย %L1 จาก %Ln รายการไปถังขยะ…"
   },
@@ -239,6 +266,9 @@
   },
   "Moving %Ln items to the trash…": {
     "other": "กำลังย้าย %Ln รายการไปถังขยะ…"
+  },
+  "Moving %Ln items: %1 of %2…": {
+    "other": "กำลังย้าย %Ln รายการ: %1 จาก %2…"
   },
   "Moving %Ln items…": {
     "other": "กำลังย้าย %Ln รายการ…"
@@ -252,8 +282,10 @@
   "Newest first": "ใหม่สุดก่อน",
   "Next (%1)": "ถัดไป (%1)",
   "Next or previous sort order": "ลำดับการจัดเรียงถัดไปหรือก่อนหน้า",
+  "Next: %1": "ถัดไป: %1",
   "No USB drives or SD cards": "ไม่มีไดรฟ์ USB หรือการ์ด SD",
   "No app is set up to open %1.": "ไม่มีแอปที่ตั้งไว้ให้เปิด %1",
+  "No applications found.": "ไม่พบแอปพลิเคชัน",
   "No matches": "ไม่พบรายการที่ตรงกัน",
   "No preview for this type. Press ⏎ to open it.": "ไม่มีตัวอย่างสำหรับประเภทนี้ กด ⏎ เพื่อเปิด",
   "Nothing matches “%1”": "ไม่มีอะไรตรงกับ “%1”",
@@ -272,6 +304,7 @@
   "Opening %1…": "กำลังเปิด %1…",
   "Opens with": "เปิดด้วย",
   "Original location": "ตำแหน่งเดิม",
+  "Other Application…": "แอปพลิเคชันอื่น…",
   "Page %1 of %2": "หน้า %1 จาก %2",
   "Password": "รหัสผ่าน",
   "Paste": "วาง",
@@ -344,6 +377,7 @@
   "Scroll": "เลื่อน",
   "Search %1": "ค้นหา %1",
   "Search %1 and below": "ค้นหา %1 และโฟลเดอร์ย่อย",
+  "Search applications": "ค้นหาแอปพลิเคชัน",
   "Search by extension, alone or after a name": "ค้นหาตามนามสกุลไฟล์ ใช้เดี่ยว ๆ หรือต่อท้ายชื่อ",
   "Search this folder and below": "ค้นหาโฟลเดอร์นี้และโฟลเดอร์ย่อย",
   "Searching…": "กำลังค้นหา…",
@@ -358,8 +392,11 @@
   "Show as columns": "แสดงแบบคอลัมน์",
   "Show as grid": "แสดงแบบตาราง",
   "Show as list": "แสดงแบบรายการ",
+  "Show fewer": "แสดงน้อยลง",
   "Show hidden files": "แสดงไฟล์ที่ซ่อนไว้",
   "Show in Home": "แสดงในโฟลเดอร์บ้าน",
+  "Show only what matches, as you type": "แสดงเฉพาะสิ่งที่ตรงกันขณะพิมพ์",
+  "Show the whole queue": "แสดงคิวทั้งหมด",
   "Show these shortcuts": "แสดงทางลัดเหล่านี้",
   "Sidebar, panes and details": "แถบด้านข้าง บานหน้าต่าง และรายละเอียด",
   "Sign in": "ลงชื่อเข้าใช้",
@@ -382,6 +419,7 @@
   "Stopped extracting; nothing was extracted.": "หยุดการแตกไฟล์ ไม่ได้แตกไฟล์ออกมาเลย",
   "Stopped extracting; only part was extracted.": "หยุดการแตกไฟล์ แตกออกมาได้เพียงบางส่วน",
   "Stopped partway: part of %1 is restored, to %2.": "หยุดกลางคัน: กู้คืน %1 ได้บางส่วน ไปยัง %2",
+  "Take out of the queue": "นำออกจากคิว",
   "Target": "ปลายทาง",
   "That drive is gone.": "ไดรฟ์นั้นหายไปแล้ว",
   "The drive couldn't be opened.": "เปิดไดรฟ์ไม่ได้",
@@ -444,6 +482,9 @@
   "Works with Mac, Windows and Linux, and holds big files.": "ใช้ได้กับ Mac, Windows และ Linux และเก็บไฟล์ขนาดใหญ่ได้",
   "You don't have permission to open this folder.": "คุณไม่มีสิทธิ์เปิดโฟลเดอร์นี้",
   "Zoom in / out": "ขยาย / ย่อ",
+  "and %Ln more": {
+    "other": "และอีก %Ln รายการ"
+  },
   "click": "คลิก",
   "data not yet available": "ข้อมูลยังไม่พร้อม",
   "drag on empty space": "ลากบนพื้นที่ว่าง",
@@ -451,6 +492,7 @@
   "incorrect password": "รหัสผ่านไม่ถูกต้อง",
   "invalid file format": "รูปแบบไฟล์ไม่ถูกต้อง",
   "right-click": "คลิกขวา",
+  "type a name": "พิมพ์ชื่อ",
   "unknown error": "ข้อผิดพลาดที่ไม่ทราบสาเหตุ",
   "unsupported security scheme": "ไม่รองรับรูปแบบความปลอดภัยนี้",
   "“%1” already exists in %2.": "“%1” มีอยู่ใน %2 แล้ว"

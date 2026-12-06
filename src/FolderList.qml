@@ -27,7 +27,7 @@ FileListView {
     onRowHeightChanged: Qt.callLater(() => { if (currentIndex >= 0) { forceLayout(); positionViewAtIndex(currentIndex, ListView.Contain) } })
 
     Selecting { id: selecting; view: list; pageStep: Math.max(1, Math.floor(list.height / list.rowHeight) - 1) }
-    Keys.onPressed: (event) => selecting.page(event) || selecting.stepList(event)
+    Keys.onPressed: (event) => selecting.handleKey(event)
 
     Band { view: list; rowHeight: list.rowHeight }
 
@@ -96,6 +96,7 @@ FileListView {
         detailed: true
         tree: backend.folder.expandable
         current: selected
+        cursor: ListView.isCurrentItem && !selected
         onToggled: { list.forceActiveFocus(); backend.folder.setExpanded(index, !expanded) }
         onClicked: (modifiers) => { selecting.click(index, modifiers); list.forceActiveFocus() }
         onActivated: backend.open(path)

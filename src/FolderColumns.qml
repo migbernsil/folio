@@ -12,30 +12,81 @@ FocusScope {
     id: view
 
     property alias currentIndex: here.currentIndex
-    readonly property int columnWidth: Math.round(260 * theme.textScale)
+    property real zoom: 1
+    // Keep both the current folder and the selected folder's contents legible
+    // in the narrower file chooser when enlarged text would otherwise push a
+    // column out of view (#243), as long as two columns still fit a readable row.
+    readonly property int columnWidth: {
+        const preferred = Math.round(260 * theme.textScale)
+        if (typeof chooser === "undefined" || !chooser || flick.width <= 1)
+            return preferred
+        const minReadable = 172 + Math.round(20 * zoom * theme.textScale) + Math.round(14 * theme.textScale)
+        const half = Math.floor((flick.width - 1) / 2)
+        if (half >= minReadable)
+            return Math.min(preferred, half)
+        return Math.min(preferred, Math.max(minReadable, Math.floor(flick.width)))
+    }
     readonly property int columnStep: columnWidth + 1
-    readonly property int rowHeight: Math.round(32 * theme.textScale)
+    onColumnStepChanged: Qt.callLater(view.revealEnd, true)
+    readonly property int rowHeight: Math.round(32 * zoom * theme.textScale)
+    function keepCurrentInView() {
+        if (here.currentIndex >= 0) {
+            here.forceLayout()
+            here.positionViewAtIndex(here.currentIndex, ListView.Contain)
+        }
+    }
+    // The rows reflow, so bring the cursor's row back into view, as the list does.
+    onRowHeightChanged: Qt.callLater(keepCurrentInView)
     // PreviewPane's minimum readable width, scaled with the font so scaled
     // labels and controls stay legible.
     readonly property int minDetailsWidth: Math.round(300 * theme.textScale)
     // Only show the details column when the active column and a readable
     // preview both fit in the viewport.
     readonly property bool detailsFit: flick.width >= columnStep + minDetailsWidth
+    readonly property bool hasDetails: detailsFit && !!detailsPane
+    // How many whole columns (ancestors + here) fit beside the preview column
+    // when details can show. Depends only on viewport width, never on whether
+    // the selection is a folder, a file, or empty — so clicking items or empty
+    // space in `here` never bounces `here` sideways.
+    readonly property int fitCols: Math.max(1, Math.floor((flick.width - minDetailsWidth) / columnStep))
     // When showing a file's details, let the flexible details column absorb
-    // the room right of as many whole visible columns (ancestors + here) as
-    // fit beside minDetailsWidth, aligning the viewport to whole column
-    // boundaries without clipping an ancestor or leaving blank space.
+    // the room right of the visible whole columns (ancestors + here) that fit
+    // beside minDetailsWidth, aligning the viewport to whole column boundaries
+    // without clipping an ancestor or leaving blank space.
     readonly property int detailsWidth: {
-        const cols = Math.max(1, Math.min(trail.count - hidden + 1, Math.floor((flick.width - minDetailsWidth) / columnStep)))
+        const offscreen = Math.max(hidden, Math.floor(scrollFloor / columnStep))
+        const cols = Math.max(1, Math.min(trail.count - offscreen + 1, fitCols))
         return Math.max(minDetailsWidth, flick.width - cols * columnStep)
     }
     // The pane whose selected file the details column describes.
     property var detailsPane: null
     readonly property var details: detailsColumn.item
 
-    function select(row, keep) { selecting.select(row, keep) }
+    property bool selectingPicked: false
+    property var pendingBand: null
+    function select(row, keep) {
+        if (pendingBand) {
+            const band = pendingBand
+            pendingBand = null
+            if (backend.path === band.folder) {
+                const rows = band.paths.map(p => backend.folder.indexOfPath(p)).filter(r => r >= 0)
+                if (rows.length > 0) {
+                    lastPickedPath = ""
+                    selecting.select(rows[0], false)
+                    backend.folder.selectRows(rows)
+                    return
+                }
+            }
+        }
+        const picked = row >= 0 && lastPickedPath.length > 0 && backend.folder.get(row).path === lastPickedPath
+        if (!picked)
+            lastPickedPath = ""
+        selectingPicked = picked
+        selecting.select(row, keep)
+        selectingPicked = false
+    }
     signal cursorLetGo()
-    function letGo() { selecting.letGo(); cursorLetGo() }
+    function letGo() { lastPickedPath = ""; pendingBand = null; selecting.letGo(); cursorLetGo() }
 
     Selecting { id: selecting; view: here; pageStep: Math.max(1, Math.floor(here.height / view.rowHeight) - 1) }
     function focusView() { here.forceActiveFocus() }
@@ -62,7 +113,13 @@ FocusScope {
     property string lastPath: ""
     property bool syncingTrail: false
     property bool revealing: false
-    property bool pendingReveal: false
+    // 0 = none, 1 = reveal if needed, 2 = snap to canonical offset.
+    property int pendingReveal: 0
+    // Minimum logical scroll offset kept so clearing selection or shrinking
+    // the preview column never forces Flickable to yank `here` rightward and
+    // slide ancestor columns back under the pointer.
+    property int scrollFloor: 0
+    property real lastFrom: 0
     function startAt(path) {
         startingAt = path
         if (backend.path === path)
@@ -71,7 +128,7 @@ FocusScope {
     function started() {
         startingAt = ""
         hidden = trail.count
-        revealEnd(true)
+        reveal(true, true)
     }
     function syncTrail() {
         syncingTrail = true
@@ -84,8 +141,10 @@ FocusScope {
         const navigated = same !== trail.count || same !== want.length || lastPath !== backend.path
         lastPath = backend.path
         // Somewhere else altogether (another drive, /) starts from its top.
-        if (same === 0)
+        if (same === 0) {
             hidden = 0
+            scrollFloor = 0
+        }
         // Columns that stay may now point at a different next folder.
         for (let i = 0; i < same; ++i)
             if (trail.get(i).next !== want[i].next)
@@ -101,11 +160,12 @@ FocusScope {
             hidden = trail.count
         }
         syncingTrail = false
+        const snap = startedNow || (navigated && same === 0)
         if (startedNow || navigated) {
             if (backend.navigating)
-                pendingReveal = true
+                pendingReveal = Math.max(pendingReveal, snap ? 2 : 1)
             else
-                revealEnd(true)
+                reveal(snap, true)
         }
     }
     onCrumbsChanged: syncTrail()
@@ -113,6 +173,10 @@ FocusScope {
     // Held steady while Backend::go() updates folder and breadcrumbs so
     // insideFolder and PreviewPane never flash on a transient row 0.
     property var selected: ({})
+    // Value-compared key so background folder-count reloads on the same item
+    // don't re-trigger reveal, and clearing selection leaves columns still.
+    readonly property string selectedKey: (selected.path ?? "") + (selected.isDir === true ? "/" : "")
+    onSelectedKeyChanged: if (selected.path && !pendingReveal) reveal(false, true)
     Binding {
         target: view
         property: "selected"
@@ -126,9 +190,10 @@ FocusScope {
     Connections {
         target: backend
         function onNavigatingChanged() {
-            if (!backend.navigating && view.pendingReveal) {
-                view.pendingReveal = false
-                view.revealEnd(true)
+            if (!backend.navigating && view.pendingReveal > 0) {
+                const snap = view.pendingReveal === 2
+                view.pendingReveal = 0
+                view.reveal(snap, true)
             }
         }
     }
@@ -138,11 +203,12 @@ FocusScope {
     function loadColumns() {
         if (syncingTrail || backend.navigating || flick.width <= 0)
             return
+        const from = logicalFrom()
         for (let i = 0; i < ancestors.count; ++i) {
             const column = ancestors.itemAt(i)
             if (!column || column.shown) continue
-            const x = column.mapToItem(flick, 0, 0).x
-            if (x + column.width > -columnWidth && x < flick.width + columnWidth)
+            const start = i * columnStep
+            if (start + columnWidth > from - columnWidth && start < from + flick.width + columnWidth)
                 column.shown = true
         }
     }
@@ -150,28 +216,142 @@ FocusScope {
     // Where the first column shown starts, from the side the columns grow
     // from: past the hidden ones and their separators.
     readonly property int hiddenWidth: hidden * columnStep
-    // Keeps the newest columns in view as the trail grows, and the hidden
-    // ones out of it: on the left, when mirrored. Never pushes the active
-    // column past the leading edge in a narrow viewport.
-    function revealEnd(forceLayout) {
-        if (syncingTrail || revealing || backend.navigating)
-            return
+    readonly property int hereStart: trail.count * columnStep
+    function currentFrom() {
+        const most = Math.max(0, flick.contentWidth - flick.width)
+        return view.LayoutMirroring.enabled ? Math.max(0, most - flick.contentX) : Math.max(0, flick.contentX)
+    }
+    function logicalFrom() {
+        return view.LayoutMirroring.enabled ? view.lastFrom : currentFrom()
+    }
+    function syncMirroredX(from) {
         revealing = true
-        pendingReveal = false
-        if (forceLayout)
-            row.forceLayout()
-        const hereStart = trail.count * columnStep
-        const from = Math.min(hereStart, Math.max(view.hiddenWidth, row.width - flick.width))
-        const contentWidth = Math.max(flick.width, row.width, view.hiddenWidth + flick.width)
+        const most = Math.max(0, flick.contentWidth - flick.width)
+        flick.contentX = Math.max(0, Math.min(most, most - from))
+        revealing = false
+    }
+    function rightSlot() {
+        return view.selected.isDir === true ? columnWidth
+             : (view.hasDetails && view.selected.path !== undefined) ? view.detailsWidth : 0
+    }
+    // Logical offset from the leading edge that shows `here` and its
+    // right-hand slot. When a preview pane can appear beside `here`, align
+    // to whole column boundaries with room for `minDetailsWidth` so alternating
+    // between a folder, a file, and empty space keeps `here` stationary.
+    function targetFrom() {
+        if (view.hasDetails)
+            return Math.max(view.hiddenWidth, (trail.count + 1 - fitCols) * columnStep)
+        return Math.min(view.hereStart, Math.max(view.hiddenWidth, view.hereStart + columnStep + rightSlot() - flick.width))
+    }
+    function setFrom(from) {
+        revealing = true
+        const clamped = Math.max(view.hiddenWidth, Math.min(view.hereStart, Math.round(from)))
+        view.scrollFloor = clamped
+        const contentWidth = Math.max(flick.width, row.width, clamped + flick.width)
         const most = Math.max(0, contentWidth - flick.width)
-        flick.contentX = view.LayoutMirroring.enabled ? most - from : from
+        flick.contentX = view.LayoutMirroring.enabled ? most - clamped : clamped
+        view.lastFrom = clamped
         revealing = false
         loadColumns()
     }
+    // Keeps the newest columns in view (`snap = true`), or only scrolls when
+    // `here` or its active right-hand column doesn't fit in the viewport
+    // (`snap = false`), leaving `here` stationary when already on screen.
+    function reveal(snap, forceLayout) {
+        if (syncingTrail || revealing || backend.navigating || flick.width <= 0)
+            return
+        if (forceLayout)
+            row.forceLayout()
+        if (snap) {
+            setFrom(targetFrom())
+            return
+        }
+        const cur = logicalFrom()
+        if (view.hereStart < cur - 1 || view.hereStart + columnStep + rightSlot() > cur + flick.width + 1) {
+            setFrom(targetFrom())
+            return
+        }
+        // Already on screen: keep the column stationary and sync scrollFloor
+        // so shrinking the trail doesn't hold dead trailing space past `here`.
+        revealing = true
+        view.scrollFloor = Math.max(view.hiddenWidth, Math.min(view.hereStart, Math.round(cur)))
+        if (view.LayoutMirroring.enabled)
+            syncMirroredX(cur)
+        else
+            revealing = false
+        loadColumns()
+    }
+    function revealEnd(forceLayout) { reveal(true, forceLayout) }
+    function revealIfNeeded() { reveal(false, true) }
     LayoutMirroring.onEnabledChanged: Qt.callLater(view.revealEnd, true)
     function enter() {
         if (view.selected.isDir && (insideFolder.loading || insideFolder.count > 0 || insideFolder.error.length > 0))
             backend.navigate(view.selected.path)
+    }
+    // Remembers an item just clicked in an ancestor or preview column so a
+    // second tap at the same spot within the double-click interval still opens
+    // it — even after that column becomes `here` (replacing the delegate) or
+    // scrolls horizontally to make room for its preview column.
+    property string lastPickedPath: ""
+    property double lastPickedAt: 0
+    property point lastPickedPos: Qt.point(0, 0)
+    function nearLastPick(scenePos) {
+        return Math.hypot(scenePos.x - lastPickedPos.x, scenePos.y - lastPickedPos.y)
+            <= Math.max(Qt.styleHints.mouseDoubleClickDistance, 1)
+    }
+    function resumeDoubleClick(modifiers, scenePos) {
+        if (modifiers !== Qt.NoModifier || !lastPickedPath)
+            return false
+        const withinTime = Date.now() - lastPickedAt <= Qt.styleHints.mouseDoubleClickInterval
+        if (!withinTime || !nearLastPick(scenePos))
+            return false
+        const target = lastPickedPath
+        lastPickedPath = ""
+        here.forceActiveFocus()
+        backend.open(target)
+        return true
+    }
+    function pickItem(path, modifiers, scenePos) {
+        if (resumeDoubleClick(modifiers, scenePos))
+            return
+        pendingBand = null
+        here.forceActiveFocus()
+        backend.showItem(path)
+        lastPickedPath = path
+        lastPickedAt = Date.now()
+        lastPickedPos = scenePos
+    }
+    function pickItems(folder, paths) {
+        if (!folder || paths.length === 0)
+            return
+        // Guard against stale rows left on screen while a slow uncached preview loads.
+        const prefix = folder.endsWith("/") ? folder : folder + "/"
+        const inFolder = paths.filter(p => p.startsWith(prefix) && p.indexOf("/", prefix.length) < 0)
+        if (inFolder.length === 0)
+            return
+        lastPickedPath = ""
+        pendingBand = inFolder.length > 1 ? { folder: folder, paths: inFolder } : null
+        here.forceActiveFocus()
+        backend.showItem(inFolder[0])
+        if (backend.path !== folder)
+            pendingBand = null
+    }
+    function focusFolder(folder, modifiers, scenePos) {
+        if (scenePos && resumeDoubleClick(modifiers, scenePos))
+            return
+        if (!folder)
+            return
+        lastPickedPath = ""
+        pendingBand = null
+        here.forceActiveFocus()
+        backend.navigate(folder, false)
+        // Clear stale selection immediately only if navigation actually moved
+        // to `folder` (prevents flashing while an uncached folder loads without
+        // wiping the current selection if `folder` is no longer accessible).
+        if (backend.path === folder && (here.currentIndex >= 0 || backend.folder.selectedCount > 0)) {
+            backend.folder.clearSelection()
+            view.letGo()
+        }
     }
 
     component Separator: Rectangle { width: 1; height: parent ? parent.height : 0; color: Qt.alpha(theme.foreground, 0.1) }
@@ -179,9 +359,38 @@ FocusScope {
     // the whole column, under its items, rather than in the list's content,
     // which ends at its last item.
     component ColumnDrop: FolderDrop { parent: items; anchors.fill: parent; z: -1 }
+    // Clicking empty space below the items in an ancestor column focuses that
+    // folder with no selection. Placed on the column under its items so empty
+    // folders and space past the last row are covered.
+    component ColumnEmptyClick: MouseArea {
+        required property ListView items
+        required property string folder
+        property point pressPos
+        property bool dragged: false
+        parent: items
+        anchors.fill: parent
+        z: -1
+        acceptedButtons: Qt.LeftButton
+        onPressed: (mouse) => {
+            if (items.indexAt(mouse.x + items.contentX, mouse.y + items.contentY) >= 0) {
+                mouse.accepted = false
+                return
+            }
+            pressPos = Qt.point(mouse.x, mouse.y)
+            dragged = false
+        }
+        onPositionChanged: (mouse) => {
+            if (Math.hypot(mouse.x - pressPos.x, mouse.y - pressPos.y) >= Qt.styleHints.startDragDistance)
+                dragged = true
+        }
+        onClicked: (mouse) => {
+            if (!dragged)
+                view.focusFolder(folder, mouse.modifiers, mapToItem(null, mouse.x, mouse.y))
+        }
+    }
     // Where the first item would be, lined up with the names.
     component ColumnEmpty: FolioText {
-        readonly property int nameInset: 14 + Math.round(20 * theme.textScale) + 12
+        readonly property int nameInset: 14 + Math.round(20 * view.zoom * theme.textScale) + 12
         x: LayoutMirroring.enabled ? view.columnWidth - width - nameInset : nameInset
         y: 8
         width: view.columnWidth - nameInset - 14
@@ -190,21 +399,69 @@ FocusScope {
         color: theme.secondaryForeground
     }
 
+    // Catches the second tap of a cross-column double-click if Tap 1
+    // scrolled the promoted column far enough to expose blank viewport
+    // space outside `row` under the pointer. Uses a MouseArea behind `flick`
+    // that declines presses over `row`, so Tap 1's release on a row can never
+    // trigger it.
+    MouseArea {
+        property point pressPos
+        property bool dragged: false
+        anchors.fill: parent
+        z: -1
+        enabled: view.lastPickedPath.length > 0
+        acceptedButtons: Qt.LeftButton
+        onPressed: (mouse) => {
+            const x = mouse.x + flick.contentX
+            if ((x >= row.x && x < row.x + row.width) || !view.nearLastPick(mapToItem(null, mouse.x, mouse.y))) {
+                mouse.accepted = false
+                return
+            }
+            pressPos = Qt.point(mouse.x, mouse.y)
+            dragged = false
+        }
+        onPositionChanged: (mouse) => {
+            if (Math.hypot(mouse.x - pressPos.x, mouse.y - pressPos.y) >= Qt.styleHints.startDragDistance)
+                dragged = true
+        }
+        onClicked: (mouse) => {
+            if (!dragged)
+                view.resumeDoubleClick(mouse.modifiers, mapToItem(null, mouse.x, mouse.y))
+        }
+    }
+
     Flickable {
         id: flick
         anchors.fill: parent
         clip: true
         acceptedButtons: Qt.NoButton
-        // Room to scroll the hidden columns out of sight even when the rest
-        // would fit.
-        contentWidth: Math.max(width, row.width, view.hiddenWidth + width)
+        // Room to scroll the hidden columns out of sight and keep `here`
+        // stationary when clearing selection or shrinking the preview column.
+        contentWidth: Math.max(width, row.width, Math.max(view.hiddenWidth, view.scrollFloor) + width)
         contentHeight: height
         boundsBehavior: Flickable.StopAtBounds
         flickDeceleration: 1800
         maximumFlickVelocity: 5000
         KineticScroll { target: flick; horizontal: true }
-        onContentXChanged: if (!view.revealing) view.loadColumns()
-        onContentWidthChanged: view.revealEnd(false)
+        onContentXChanged: {
+            if (view.revealing || view.syncingTrail || backend.navigating)
+                return
+            view.lastPickedPath = ""
+            const from = view.currentFrom()
+            view.lastFrom = from
+            // Raise scrollFloor when scrolling right so a later deselection keeps
+            // `here` in place, without shrinking contentWidth mid-scroll (which
+            // would interrupt RTL KineticScroll wheel animations).
+            if (from > view.scrollFloor)
+                view.scrollFloor = Math.min(view.hereStart, Math.floor(from))
+            view.loadColumns()
+        }
+        onContentWidthChanged: {
+            // In RTL, growing or shrinking contentWidth shifts contentX = most - from;
+            // keep the logical scroll offset steady instead of drifting.
+            if (view.LayoutMirroring.enabled && !view.revealing && !view.syncingTrail && !backend.navigating)
+                view.syncMirroredX(view.lastFrom)
+        }
         onWidthChanged: view.revealEnd(false)
         ScrollBar.horizontal: FolioScrollBar { }
 
@@ -214,9 +471,6 @@ FocusScope {
             // edge by hand when mirrored.
             x: LayoutMirroring.enabled ? parent.width - width : 0
             height: flick.height
-            // Keep revealing the newest column even when flick.contentWidth is
-            // clamped to width or hiddenWidth + width and doesn't change.
-            onWidthChanged: view.revealEnd(false)
 
             // The folders on the way here, each showing which way the trail goes.
             Repeater {
@@ -244,6 +498,7 @@ FocusScope {
                                 path: ancestor.path
                                 showHidden: backend.folder.showHidden
                                 sortMode: { backend.sortsRevision; return backend.sortOf(ancestor.path) }
+                                foldersFirst: backend.folder.foldersFirst
                                 filter: backend.folder.filter
                                 onLoaded: column.revealNext()
                             }
@@ -252,6 +507,10 @@ FocusScope {
                         Connections {
                             target: translator
                             function onChanged() { if (column.model) column.model.reload() }
+                        }
+                        Connections {
+                            target: view
+                            function onRowHeightChanged() { Qt.callLater(column.revealNext) }
                         }
                         function revealNext() {
                             if (!model || model.count === 0 || height <= 0)
@@ -262,6 +521,7 @@ FocusScope {
                         }
                         onHeightChanged: if (!revealed) revealNext()
                         ColumnDrop { items: column; folder: ancestor.path }
+                        ColumnEmptyClick { items: column; folder: ancestor.path }
                         TapHandler {
                             acceptedButtons: Qt.RightButton
                             onTapped: (point) => {
@@ -275,9 +535,10 @@ FocusScope {
                         }
                         delegate: FileRow {
                             width: column.width
+                            zoom: view.zoom
                             chevron: true
                             trail: name === ancestor.next
-                            onClicked: { here.forceActiveFocus(); isDir ? backend.navigate(path) : backend.showItem(path) }
+                            onClicked: (modifiers) => view.pickItem(path, modifiers, tapScenePosition)
                             onActivated: backend.open(path)
                         }
                     }
@@ -300,6 +561,7 @@ FocusScope {
                 currentIndex: -1
                 highlightFollowsCurrentItem: false
                 model: backend.folder
+                onContentYChanged: if (!backend.navigating && !view.selectingPicked) view.lastPickedPath = ""
 
                 TapHandler {
                     acceptedButtons: Qt.RightButton
@@ -308,7 +570,7 @@ FocusScope {
                 Band { view: here; rowHeight: view.rowHeight }
                 ColumnDrop { items: here; folder: backend.path }
 
-                Keys.onPressed: (event) => selecting.page(event) || selecting.stepList(event)
+                Keys.onPressed: (event) => selecting.handleKey(event)
                 // Into a folder is the way the columns grow: leftward, when
                 // mirrored.
                 Keys.onRightPressed: (event) => {
@@ -322,9 +584,18 @@ FocusScope {
 
                 delegate: FileRow {
                     width: here.width
+                    zoom: view.zoom
                     chevron: true
                     current: selected
-                    onClicked: (modifiers) => { selecting.click(index, modifiers); here.forceActiveFocus() }
+                    cursor: ListView.isCurrentItem && !selected
+                    onClicked: (modifiers) => {
+                        if (view.resumeDoubleClick(modifiers, tapScenePosition))
+                            return
+                        view.lastPickedPath = ""
+                        view.pendingBand = null
+                        selecting.click(index, modifiers)
+                        here.forceActiveFocus()
+                    }
                     onActivated: backend.open(path)
                 }
 
@@ -332,7 +603,7 @@ FocusScope {
                     readonly property bool searching: backend.folder.loading && backend.folder.query.length > 0
                     visible: here.count === 0 && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                     text: searching ? qsTr("Searching…")
-                        : backend.folder.query ? qsTr("No matches")
+                        : backend.folder.query || backend.folder.narrow ? qsTr("No matches")
                         : plugins.views[backend.path] && plugins.views[backend.path].empty ? plugins.views[backend.path].empty : qsTr("Empty")
                 }
             }
@@ -357,17 +628,27 @@ FocusScope {
                     path: view.selected.isDir === true ? view.selected.path : ""
                     showHidden: backend.folder.showHidden
                     sortMode: { backend.sortsRevision; return backend.sortOf(insideFolder.path) }
+                    foldersFirst: backend.folder.foldersFirst
                     filter: backend.folder.filter
                 }
                 Connections {
                     target: translator
                     function onChanged() { insideFolder.reload() }
                 }
+                Band {
+                    view: inside
+                    folder: insideFolder
+                    rowHeight: view.rowHeight
+                    onClickedEmpty: (modifiers, scenePos) => view.focusFolder(insideFolder.path, modifiers, scenePos)
+                    onFinished: (paths) => view.pickItems(insideFolder.path, paths)
+                }
                 ColumnDrop { items: inside; folder: view.selected.path ?? "" }
                 delegate: FileRow {
                     width: inside.width
+                    zoom: view.zoom
                     chevron: true
-                    onClicked: { here.forceActiveFocus(); backend.showItem(path) }
+                    current: selected
+                    onClicked: (modifiers) => view.pickItem(path, modifiers, tapScenePosition)
                     onActivated: backend.open(path)
                 }
 
@@ -384,7 +665,7 @@ FocusScope {
             // a readable preview.
             Loader {
                 id: detailsColumn
-                active: view.detailsFit && !!view.detailsPane && view.selected.path !== undefined && view.selected.isDir !== true
+                active: view.hasDetails && view.selected.path !== undefined && view.selected.isDir !== true
                 visible: active
                 onVisibleChanged: Qt.callLater(row.forceLayout)
                 width: view.detailsWidth

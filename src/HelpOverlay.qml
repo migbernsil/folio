@@ -47,13 +47,15 @@ Rectangle {
             [qsTr("Back / forward"), [["Alt", "←"], ["Alt", "→"]]],
             [qsTr("Go home"), [["Alt", "Home"]]],
             [qsTr("Type a path or a server's address"), [["Ctrl", "L"], ["Alt", "D"]]],
+            [qsTr("Show only what matches, as you type"), [["~" + qsTr("type a name")]]],
             [qsTr("Search this folder and below"), [["/"]]],
             [qsTr("Search by extension, alone or after a name"), [["/", "~ext:jpg,png"]]],
             [qsTr("Sidebar, panes and details"), [["Tab"], ["Shift", "Tab"]]]
         ]},
         { title: qsTr("Selecting"), shortcuts: [
             [qsTr("Select a range"), [["Shift", "~" + qsTr("click")], ["Shift", "↑↓"]]],
-            [qsTr("Add or remove one"), [["Alt", "~" + qsTr("click")]]],
+            [qsTr("Add or remove one"), [["Ctrl", "~" + qsTr("click")], ["Ctrl", "Space"]]],
+            [qsTr("Move without changing the selection"), [["Ctrl", "↑↓"]]],
             [qsTr("Select with a rectangle"), [["~" + qsTr("drag on empty space")]]],
             [qsTr("Select everything"), [["Ctrl", "A"]]]
         ]},
@@ -70,12 +72,14 @@ Rectangle {
             [qsTr("Undo / redo"), [["Ctrl", "Z"], ["Ctrl", "Shift", "Z"]]],
             [qsTr("Pin or unpin the folder"), [["Ctrl", "P"]]],
             [qsTr("Everything else"), [["~" + qsTr("right-click")], ["Alt", "⏎"]]],
-            [qsTr("Stop the work under way"), [["Escape"]]]
+            [qsTr("Stop the work under way"), [["Escape"]]],
+            [qsTr("Clear what waits behind it"), [["Shift", "Escape"]]]
         ]},
         { title: qsTr("View"), shortcuts: [
             [qsTr("Columns, list or grid"), [["Ctrl", "1"], ["Ctrl", "2"], ["Ctrl", "3"]]],
             [qsTr("Bigger, smaller or normal tiles and rows"), [["Ctrl", "="], ["Ctrl", "-"], ["Ctrl", "0"]]],
-            [qsTr("Next or previous sort order"), [["S"], ["Shift", "S"]]],
+            [qsTr("Next or previous sort order"), [["Ctrl", "S"], ["Ctrl", "Shift", "S"]]],
+            [qsTr("Folders first"), [["Ctrl", "Alt", "S"]]],
             [qsTr("Show hidden files"), [["Ctrl", "H"]]],
             [qsTr("Reload"), [["F5"]]]
         ]},
@@ -84,8 +88,7 @@ Rectangle {
             [qsTr("Split into two panes"), [["Ctrl", "Alt", "N"]]],
             [qsTr("Close the right pane"), [["Ctrl", "W"]]],
             [qsTr("Unpin from the sidebar"), [["Delete"]]],
-            [qsTr("Show these shortcuts"), [["?"]]],
-            [qsTr("Close the window"), [["Q"]]]
+            [qsTr("Show these shortcuts"), [["?"]]]
         ]}
     ]
 

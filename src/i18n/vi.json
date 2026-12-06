@@ -21,8 +21,6 @@
   "%1 has no record of where it came from.": "%1 không có thông tin về nguồn gốc.",
   "%1 is already under Home.": "%1 đã nằm trong thư mục Nhà.",
   "%1 is ejected and safe to remove.": "%1 đã được đẩy ra và có thể tháo ra an toàn.",
-  "%1 is in use and can't be ejected.": "%1 đang được sử dụng nên không thể đẩy ra.",
-  "%1 is in use and can't be unmounted.": "%1 đang được sử dụng nên không thể ngắt kết nối.",
   "%1 is no longer there.": "%1 không còn ở đó nữa.",
   "%1 isn't a folder.": "%1 không phải là thư mục.",
   "%1 keeps at most %2 characters of a drive's name.": "%1 chỉ giữ tối đa %2 ký tự trong tên ổ đĩa.",
@@ -46,6 +44,7 @@
   "Add or remove one": "Thêm hoặc bỏ một mục",
   "Add the exported folder, as in nfs://%1/export.": "Thêm thư mục đã xuất, như nfs://%1/export.",
   "Archive": "Lưu trữ",
+  "Back": "Quay lại",
   "Back / ahead 5 seconds": "Tua lùi / tua tiến 5 giây",
   "Back / forward": "Quay lại / Tiến",
   "Bigger, smaller or normal tiles and rows": "Ô và hàng lớn hơn, nhỏ hơn hoặc bình thường",
@@ -70,9 +69,11 @@
   "Cancel": "Hủy",
   "Check the server": "Kiểm tra máy chủ",
   "Choose": "Chọn",
+  "Clear Recents": "Xóa các mục gần đây",
+  "Clear queue": "Xóa hàng đợi",
+  "Clear what waits behind it": "Xóa các mục chờ phía sau nó",
   "Close": "Đóng",
   "Close the right pane": "Đóng ngăn bên phải",
-  "Close the window": "Đóng cửa sổ",
   "Close this pane": "Đóng ngăn này",
   "Columns, list or grid": "Cột, danh sách hoặc lưới",
   "Compress": "Nén",
@@ -87,12 +88,21 @@
   "Connecting to %1…": "Đang kết nối tới %1…",
   "Copied %1, but couldn't remove the original.": "Đã sao chép %1, nhưng không thể xóa bản gốc.",
   "Copy": "Sao chép",
+  "Copy %1 to %2": "Sao chép %1 đến %2",
+  "Copy %Ln items to %1": {
+    "other": "Sao chép %Ln mục đến %1"
+  },
   "Copy Path": "Sao chép đường dẫn",
   "Copy the path as text": "Sao chép đường dẫn dưới dạng văn bản",
+  "Copy to %1": "Sao chép đến %1",
   "Copy, cut, paste": "Sao chép, cắt, dán",
   "Copying %1: %2 of %3…": "Đang sao chép %1: %2 trong số %3…",
+  "Copying %1…": "Đang sao chép %1…",
   "Copying %L1 of %Ln items…": {
     "other": "Đang sao chép %L1 trong số %Ln mục…"
+  },
+  "Copying %Ln items: %1 of %2…": {
+    "other": "Đang sao chép %Ln mục: %1 trong số %2…"
   },
   "Copying %Ln items…": {
     "other": "Đang sao chép %Ln mục…"
@@ -101,6 +111,7 @@
   "Could not open file": "Không thể mở tệp",
   "Couldn't burn %1 to %2": "Không thể ghi %1 vào %2",
   "Couldn't burn %1 to %2. %3": "Không thể ghi %1 vào %2. %3",
+  "Couldn't clear Recents.": "Không thể xóa các mục gần đây.",
   "Couldn't compress: %1": "Không thể nén: %1",
   "Couldn't connect to %1: %2": "Không thể kết nối tới %1: %2",
   "Couldn't copy %1.": "Không thể sao chép %1.",
@@ -117,10 +128,12 @@
   "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.": "Không thể giải nén %1: tệp bị hỏng hoặc không phải là tệp lưu trữ Folio đọc được.",
   "Couldn't extract %1: it's protected by a password.": "Không thể giải nén %1: tệp được bảo vệ bằng mật khẩu.",
   "Couldn't format %1. %2": "Không thể định dạng %1. %2",
+  "Couldn't import pins to %1.": "Không thể nhập các mục ghim vào %1.",
   "Couldn't list this archive.": "Không thể liệt kê tệp lưu trữ này.",
   "Couldn't make %1 executable.": "Không thể đặt quyền thực thi cho %1.",
   "Couldn't make %1 not executable.": "Không thể bỏ quyền thực thi của %1.",
   "Couldn't make %1 the default app for %2: %3": "Không thể đặt %1 làm ứng dụng mặc định cho %2: %3",
+  "Couldn't mount %1: %2": "Không thể gắn kết %1: %2",
   "Couldn't move %1 to the trash to replace it: %2": "Không thể chuyển %1 vào thùng rác để thay thế: %2",
   "Couldn't move %1 to the trash: %2": "Không thể chuyển %1 vào thùng rác: %2",
   "Couldn't move to the trash: %1": "Không thể chuyển vào thùng rác: %1",
@@ -133,6 +146,7 @@
   "Couldn't remove %1.": "Không thể xóa %1.",
   "Couldn't rename %1.": "Không thể đổi tên %1.",
   "Couldn't save the hidden folders to %1.": "Không thể lưu các thư mục ẩn vào %1.",
+  "Couldn't save the pin order to %1.": "Không thể lưu thứ tự ghim vào %1.",
   "Couldn't save the pin to %1.": "Không thể lưu ghim vào %1.",
   "Couldn't start a terminal: xdg-terminal-exec isn't installed.": "Không thể khởi động terminal: xdg-terminal-exec chưa được cài đặt.",
   "Couldn't unmount %1: %2": "Không thể ngắt kết nối %1: %2",
@@ -199,6 +213,8 @@
   },
   "Folder · Empty": "Thư mục · Trống",
   "Folders can't be made here.": "Không thể tạo thư mục tại đây.",
+  "Folders first": "Thư mục trước",
+  "Folders mixed in": "Thư mục trộn cùng tệp",
   "Folio can't make that kind of drive.": "Folio không thể tạo loại ổ đĩa đó.",
   "For Linux only, keeping Linux's permissions.": "Chỉ dành cho Linux, giữ nguyên quyền của Linux.",
   "Format": "Định dạng",
@@ -207,6 +223,7 @@
   "Formatted %1.": "Đã định dạng %1.",
   "Formatting %1…": "Đang định dạng %1…",
   "Format…": "Định dạng…",
+  "Forward": "Đi tiếp",
   "Free space": "Dung lượng trống",
   "GVfs gave no local folder for the mount": "GVfs không cung cấp thư mục cục bộ cho điểm gắn kết",
   "Go home": "Về thư mục nhà",
@@ -227,10 +244,20 @@
   "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.": "Gộp sẽ thêm nội dung của thư mục này vào thư mục kia. Các mục trùng tên bên trong sẽ bị thay thế, và các mục bị thay thế sẽ được chuyển vào thùng rác.",
   "Modified": "Đã sửa đổi",
   "Mount": "Kết nối",
+  "Move %1 to %2": "Di chuyển %1 đến %2",
+  "Move %Ln items to %1": {
+    "other": "Di chuyển %Ln mục đến %1"
+  },
+  "Move Down": "Di chuyển xuống",
+  "Move Up": "Di chuyển lên",
+  "Move some and copy others to %1": "Di chuyển một số, sao chép số khác đến %1",
   "Move the selection": "Di chuyển lựa chọn",
+  "Move to %1": "Di chuyển đến %1",
   "Move to the trash": "Chuyển vào thùng rác",
+  "Move without changing the selection": "Di chuyển mà không thay đổi lựa chọn",
   "Moved only part of %1: %2": "Chỉ di chuyển được một phần của %1: %2",
   "Moving %1: %2 of %3…": "Đang di chuyển %1: %2 trong số %3…",
+  "Moving %1…": "Đang di chuyển %1…",
   "Moving %L1 of %Ln items to the trash…": {
     "other": "Đang di chuyển %L1 trong số %Ln mục vào thùng rác…"
   },
@@ -239,6 +266,9 @@
   },
   "Moving %Ln items to the trash…": {
     "other": "Đang di chuyển %Ln mục vào thùng rác…"
+  },
+  "Moving %Ln items: %1 of %2…": {
+    "other": "Đang di chuyển %Ln mục: %1 trong số %2…"
   },
   "Moving %Ln items…": {
     "other": "Đang di chuyển %Ln mục…"
@@ -252,8 +282,10 @@
   "Newest first": "Mới nhất trước",
   "Next (%1)": "Tiếp theo (%1)",
   "Next or previous sort order": "Thứ tự sắp xếp tiếp theo hoặc trước đó",
+  "Next: %1": "Tiếp theo: %1",
   "No USB drives or SD cards": "Không có ổ USB hoặc thẻ SD nào",
   "No app is set up to open %1.": "Chưa có ứng dụng nào được đặt để mở %1.",
+  "No applications found.": "Không tìm thấy ứng dụng nào.",
   "No matches": "Không có kết quả phù hợp",
   "No preview for this type. Press ⏎ to open it.": "Không có bản xem trước cho loại này. Nhấn ⏎ để mở.",
   "Nothing matches “%1”": "Không có gì khớp với “%1”",
@@ -272,6 +304,7 @@
   "Opening %1…": "Đang mở %1…",
   "Opens with": "Mở bằng",
   "Original location": "Vị trí gốc",
+  "Other Application…": "Ứng dụng khác…",
   "Page %1 of %2": "Trang %1 trong số %2",
   "Password": "Mật khẩu",
   "Paste": "Dán",
@@ -344,6 +377,7 @@
   "Scroll": "Cuộn",
   "Search %1": "Tìm trong %1",
   "Search %1 and below": "Tìm trong %1 và bên dưới",
+  "Search applications": "Tìm kiếm ứng dụng",
   "Search by extension, alone or after a name": "Tìm theo phần mở rộng, riêng lẻ hoặc sau tên",
   "Search this folder and below": "Tìm trong thư mục này và bên dưới",
   "Searching…": "Đang tìm kiếm…",
@@ -358,8 +392,11 @@
   "Show as columns": "Hiển thị dạng cột",
   "Show as grid": "Hiển thị dạng lưới",
   "Show as list": "Hiển thị dạng danh sách",
+  "Show fewer": "Hiện ít hơn",
   "Show hidden files": "Hiện tệp ẩn",
   "Show in Home": "Hiện trong Home",
+  "Show only what matches, as you type": "Chỉ hiển thị nội dung khớp khi bạn nhập",
+  "Show the whole queue": "Hiện toàn bộ hàng đợi",
   "Show these shortcuts": "Hiện các phím tắt này",
   "Sidebar, panes and details": "Thanh bên, ngăn và chi tiết",
   "Sign in": "Đăng nhập",
@@ -382,6 +419,7 @@
   "Stopped extracting; nothing was extracted.": "Đã dừng giải nén; chưa giải nén gì.",
   "Stopped extracting; only part was extracted.": "Đã dừng giải nén; chỉ giải nén được một phần.",
   "Stopped partway: part of %1 is restored, to %2.": "Đã dừng giữa chừng: một phần của %1 đã được khôi phục về %2.",
+  "Take out of the queue": "Xóa khỏi hàng đợi",
   "Target": "Đích",
   "That drive is gone.": "Ổ đĩa đó không còn nữa.",
   "The drive couldn't be opened.": "Không thể mở ổ đĩa.",
@@ -444,6 +482,9 @@
   "Works with Mac, Windows and Linux, and holds big files.": "Dùng được với Mac, Windows và Linux, và chứa được các tệp lớn.",
   "You don't have permission to open this folder.": "Bạn không có quyền mở thư mục này.",
   "Zoom in / out": "Phóng to / thu nhỏ",
+  "and %Ln more": {
+    "other": "và %Ln mục nữa"
+  },
   "click": "nhấp chuột",
   "data not yet available": "dữ liệu chưa sẵn sàng",
   "drag on empty space": "kéo trên vùng trống",
@@ -451,6 +492,7 @@
   "incorrect password": "mật khẩu không đúng",
   "invalid file format": "định dạng tệp không hợp lệ",
   "right-click": "nhấp chuột phải",
+  "type a name": "nhập tên",
   "unknown error": "lỗi không xác định",
   "unsupported security scheme": "phương thức bảo mật không được hỗ trợ",
   "“%1” already exists in %2.": "“%1” đã tồn tại trong %2."

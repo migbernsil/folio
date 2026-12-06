@@ -2,7 +2,7 @@
 
 A plugin adds something Folio doesn't know about on its own: a section in the
 sidebar, a status on one of its rows, entries in the right-click menu, rows
-in the details column, or a view in the main pane. Tailscale, Dropbox and LocalSend come with
+in the details column, or a view in the main pane. Tailscale, Dropbox, LocalSend and Transcode come with
 Folio as plugins, and they use nothing that isn't described here, so a plugin
 you write sits on equal footing with them.
 
@@ -23,7 +23,7 @@ in, or Folio won't run it.
 
 | Folder | What's there |
 | --- | --- |
-| `/usr/share/folio/plugins/<id>/` | Plugins installed by packages, including the three that come with Folio. |
+| `/usr/share/folio/plugins/<id>/` | Plugins installed by packages, including the ones that come with Folio. |
 | `~/.local/share/folio/plugins/<id>/` (`$XDG_DATA_HOME`) | Your own. One with the same id replaces the packaged one entirely. |
 
 The folder's name is the plugin's id: lowercase letters, digits and dashes,
@@ -34,8 +34,8 @@ place of `/usr/share/folio/plugins` (the user's folder still wins).
 
 ## A complete example
 
-This plugin lists the remote folders bookmarked in GTK's bookmarks (the
-`sftp://` and `smb://` lines Folio's Pinned section leaves out) in a sidebar
+This plugin lists the remote folders in Folio's bookmarks (the
+`sftp://` and `smb://` entries Folio's Pinned section leaves out) in a sidebar
 section called Servers, opens them through GVfs, and adds Share > Upload To
 with one entry per server.
 
@@ -54,7 +54,7 @@ with one entry per server.
 ```json
 {
   "folio": 1,
-  "requires": ["gio"],
+  "requires": ["jq", "gio"],
   "poll": { "command": ["./servers"], "every": 60 },
   "section": { "title": "Servers" },
   "actions": [
@@ -69,27 +69,33 @@ the Upload To menu:
 
 ```sh
 #!/bin/sh
-# Lists the remote bookmarks in GTK's bookmarks file, one item per server.
-bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/bookmarks"
+# Lists Folio's remote bookmarks, one item per server.
+bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/folio/bookmarks.json"
 
-# A bookmark's label can hold quotes or backslashes, which JSON escapes.
-quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+[ -r "$bookmarks" ] || { printf '{"items":[]}\n'; exit 0; }
 
-printf '{"items":['
-grep -E '^(sftp|smb|davs?|ftp)://' "$bookmarks" 2>/dev/null | {
-  separator=
-  while read -r url label; do
-    # Bookmarks without a label go by their server's name.
-    host=${url#*://}
-    host=${host%%/*}
-    scheme=$(printf '%s' "${url%%://*}" | tr 'a-z' 'A-Z')
-    printf '%s{"id":%s,"name":%s,"icon":"server.svg","subtitle":"%s",' \
-      "$separator" "$(quote "$url")" "$(quote "${label:-$host}")" "$scheme"
-    printf '"details":[["Address",%s]],"open":{"mount":%s}}' "$(quote "$url")" "$(quote "$url")"
-    separator=,
-  done
-}
-printf ']}\n'
+jq -sc '
+  if length == 1 and (.[0] | type) == "array" then
+    {
+      items: [
+        .[0][]
+        | select((.uri? // "") | test("^(sftp|smb|davs?|ftp)://"))
+        | (.uri | sub("^[^:]+://"; "") | split("/")[0]) as $host
+        | (.uri | split("://")[0] | ascii_upcase) as $scheme
+        | {
+            id: .uri,
+            name: (if (.label // "") == "" then $host else .label end),
+            icon: "server.svg",
+            subtitle: $scheme,
+            details: [["Address", .uri]],
+            open: { mount: .uri }
+          }
+      ]
+    }
+  else
+    { items: [] }
+  end
+' "$bookmarks" 2>/dev/null || printf '{"items":[]}\n'
 ```
 
 `upload`, which Folio runs with the selected files as its arguments and the
@@ -242,7 +248,7 @@ Every command runs in the plugin's folder, with no input, and with:
 | --- | --- |
 | `FOLIO_PLUGIN_DIR` | The plugin's folder. |
 | `FOLIO_LANGUAGE` | The language Folio is showing, as Omarchy's code: `en`, `da`, `pt-BR`. Folio translates the text you print itself (see [Translations](#translations)); this is for anything else that should follow the language. |
-| `FOLIO_TARGET`, `FOLIO_TARGET_NAME` | For an action in a submenu, the chosen item's `id` and `name`. |
+| `FOLIO_TARGET`, `FOLIO_TARGET_NAME` | For an action in a submenu, the chosen target's `id` and `name`. |
 
 Each command starts in a process group of its own, and when it finishes or
 Folio ends it, the whole group goes, so nothing it started lingers. What it prints on
@@ -416,8 +422,9 @@ An item's `open` is one of:
 
 Each action runs its `command` with the selected paths appended as
 arguments. With `"to": "items"` the action is a submenu with one entry per
-item instead, and the chosen item comes in `FOLIO_TARGET` and
-`FOLIO_TARGET_NAME`.
+item instead, or with `"targets"` a submenu with a fixed list of
+`{"id", "name"}` entries; either way, the chosen entry comes in `FOLIO_TARGET`
+and `FOLIO_TARGET_NAME`.
 
 | Key | Meaning |
 | --- | --- |
@@ -426,11 +433,12 @@ item instead, and the chosen item comes in `FOLIO_TARGET` and
 | `command` | Required. |
 | `menu` | `"main"` (the default) for an entry in the menu itself, `"share"` for one under Share. |
 | `to` | `"items"` for a submenu of the plugin's items. It only shows while there are items. |
+| `targets` | A non-empty list of `{"id", "name"}` objects for a fixed submenu (mutually exclusive with `"to": "items"`). Each `id` is unique in the action; each `name` is translated. |
 | `under` | Folders the selection must be inside, every item of it. `~` works. |
 | `types` | Types the selection must be of, every item of it, as MIME types: `application/pdf`, or `image/*` for every kind of picture. A type takes the types that are kinds of it, so `text/plain` takes source code too, and a folder is `inode/directory`. Folio tells a file's type by its name. |
 | `files` | `true` when the entry can't take folders: it doesn't show while a folder is selected. |
 | `single` | `true` when the entry takes one item: it doesn't show for several. |
-| `busy` | What the status bar says while it runs; `%1` is the chosen item's name in a submenu, or the first file's name. Translated. |
+| `busy` | What the status bar says while it runs; `%1` is the chosen target's name in a submenu, or the first file's name. Translated. |
 | `detach` | `true` to start it and not wait (see [Running commands](#running-commands)). |
 
 Actions show on files and folders wherever Folio lists real ones, never in a
@@ -592,3 +600,7 @@ there.
   ]
 }
 ```
+
+**transcode** transcodes pictures (`magick`) and videos (`ffmpeg`) from a
+right-click submenu, saving each alongside its source without overwriting
+existing files.
