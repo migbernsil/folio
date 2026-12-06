@@ -277,6 +277,18 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
         if (!S_ISDIR(st.st_mode))
             continue;
         const dev_t drive = st.st_dev;
+        // A bind mount is on the same drive as the folder it's mounted in,
+        // so the drive alone doesn't stop the count at it; the mount it's
+        // on does. And each folder once: a bind mount of a folder above
+        // would lead back into it again and again.
+        const auto mountOf = [](int dirfd, const char *name, int flags) -> std::optional<quint64> {
+            struct statx sx{};
+            if (::statx(dirfd, name, flags, STATX_MNT_ID, &sx) != 0 || !(sx.stx_mask & STATX_MNT_ID))
+                return std::nullopt;
+            return quint64(sx.stx_mnt_id);
+        };
+        const std::optional<quint64> mount = mountOf(AT_FDCWD, top.constData(), 0);
+        QSet<QPair<dev_t, ino_t>> visited{qMakePair(st.st_dev, st.st_ino)};
         std::vector<QByteArray> folders{top};
         while (!folders.empty() && !stop) {
             const QByteArray folder = std::move(folders.back());
@@ -299,8 +311,12 @@ Inspection::Totals Inspection::measure(const QStringList &paths, const std::atom
                     continue;
                 }
                 add(child, true);
-                if (S_ISDIR(child.st_mode) && child.st_dev == drive)
+                if (S_ISDIR(child.st_mode) && child.st_dev == drive
+                    && (!mount || mountOf(fd, name, AT_SYMLINK_NOFOLLOW) == mount)
+                    && !visited.contains(qMakePair(child.st_dev, child.st_ino))) {
+                    visited.insert(qMakePair(child.st_dev, child.st_ino));
                     folders.push_back(folder + '/' + name);
+                }
                 // Within a folder too, so a big or slow one shows it's
                 // getting somewhere.
                 if (report && clock.elapsed() >= 150) {

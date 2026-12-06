@@ -6095,6 +6095,34 @@ private slots:
         QVERIFY(Inspection::read(home.path()).value("isDir").toBool());
     }
 
+    void inspectionCountStopsAtBindMounts()
+    {
+        // A bind mount is on the same drive as the folder holding it, and
+        // one of a folder above leads back round for ever: the count stops
+        // at it, as it does at any other mount. Binding takes privileges a
+        // test seldom has (run under `unshare -rm` it does).
+        QTemporaryDir home;
+        for (const char *folder : {"photos/loop", "photos/other", "elsewhere"})
+            QVERIFY(QDir(home.path()).mkpath(folder));
+        write(home.filePath("photos/a.jpg"), QByteArray(1000, 'x'));
+        write(home.filePath("elsewhere/b.bin"), QByteArray(500, 'x'));
+        const auto bind = [&](const QString &from, const QString &to) {
+            return ::mount(QFile::encodeName(from).constData(), QFile::encodeName(to).constData(), nullptr,
+                           MS_BIND, nullptr) == 0;
+        };
+        if (!bind(home.path(), home.filePath("photos/loop")))
+            QSKIP("Can't bind mount here; run under unshare -rm.");
+        const auto unbind = qScopeGuard([&] {
+            ::umount2(QFile::encodeName(home.filePath("photos/other")).constData(), MNT_DETACH);
+            ::umount2(QFile::encodeName(home.filePath("photos/loop")).constData(), MNT_DETACH);
+        });
+        QVERIFY(bind(home.filePath("elsewhere"), home.filePath("photos/other")));
+        std::atomic<bool> go = false;
+        const Inspection::Totals totals = Inspection::measure({home.filePath("photos")}, go);
+        QCOMPARE(totals.bytes, qint64(1000));
+        QCOMPARE(totals.files, qint64(1));
+    }
+
     void inspectionRereadsPermissionsOffTheWindow()
     {
         QTemporaryDir home;
