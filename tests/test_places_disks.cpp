@@ -827,6 +827,114 @@ private slots:
         QTRY_COMPARE(backend.path(), places.places().first().toMap().value("path").toString());
     }
 
+    void sidebarFoldsHomeAway()
+    {
+        QTemporaryDir home;
+        for (const char *dir : {"Documents", "Music"})
+            QVERIFY(QDir(home.path()).mkpath(dir));
+        auto places = std::make_unique<Places>(home.path());
+        QVERIFY(places->homeOpen());
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Backend backend(home.path());
+        backend.navigate("/");
+        QTRY_COMPARE(backend.path(), QString("/"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("places", places.get());
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{
+            {"sections", QVariantList{}},
+            {"marks", QVariantMap{}},
+        });
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 650; height: 480; visible: true
+                Sidebar { id: sidebar; objectName: "sidebar"; width: 190; height: 480 }
+                function rowNamed(name) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === name && item.clicked)
+                            return item
+                        stack.push(...item.children)
+                    }
+                    return null
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarFoldTest.qml"));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        auto *quickWindow = qobject_cast<QQuickWindow *>(window.get());
+        QVERIFY(QTest::qWaitForWindowExposed(quickWindow));
+        auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+        auto *label = window->findChild<QQuickItem *>("homeLabel");
+        auto *chevron = window->findChild<QQuickItem *>("homeFold");
+        QVERIFY(sidebar && label && chevron);
+        auto rowNamed = [&](const QString &name) {
+            QVariant result;
+            QMetaObject::invokeMethod(window.get(), "rowNamed", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, name));
+            return result.value<QQuickItem *>();
+        };
+        const auto click = [&](QQuickItem *item) {
+            QTest::mouseClick(quickWindow, Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+        };
+        QTRY_VERIFY(rowNamed("Documents"));
+        const int rows = sidebar->property("rows").toList().size();
+
+        // The chevron folds Home's folders away, without going home; the
+        // rows below move up, and the keyboard's list loses them too.
+        click(chevron);
+        QTRY_VERIFY(!places->homeOpen());
+        QTRY_VERIFY(!rowNamed("Documents"));
+        QCOMPARE(backend.path(), QString("/"));
+        QCOMPARE(sidebar->property("rows").toList().size(), rows - 2);
+        QCOMPARE(sidebar->property("pinnedAt").toInt(), sidebar->property("homeAt").toInt());
+
+        // Folded it stays, the next time Folio opens.
+        QVERIFY(!Places(home.path()).homeOpen());
+
+        // The word itself still goes home.
+        QTest::mouseClick(quickWindow, Qt::LeftButton, Qt::NoModifier,
+                          label->mapToScene(QPointF(4, label->height() / 2)).toPoint());
+        QTRY_COMPARE(backend.path(), home.path());
+        QVERIFY(!places->homeOpen());
+
+        // By the keyboard, as a tree's branch: Right opens it, Left folds it,
+        // Return goes home.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+        QCOMPARE(sidebar->property("cursor").toInt(), sidebar->property("homeLabelAt").toInt());
+        QTest::keyClick(quickWindow, Qt::Key_Right);
+        QTRY_VERIFY(places->homeOpen());
+        QTRY_VERIFY(rowNamed("Documents"));
+        QVERIFY(Places(home.path()).homeOpen());
+        // Folding from one of its folders leaves the keyboard on the label.
+        QTest::keyClick(quickWindow, Qt::Key_Down);
+        QCOMPARE(sidebar->property("cursor").toInt(), sidebar->property("homeAt").toInt());
+        QTest::keyClick(quickWindow, Qt::Key_Up);
+        QTest::keyClick(quickWindow, Qt::Key_Left);
+        QTRY_VERIFY(!places->homeOpen());
+        QCOMPARE(sidebar->property("cursor").toInt(), sidebar->property("homeLabelAt").toInt());
+        // Left again does nothing more; Right on an open Home goes there.
+        QTest::keyClick(quickWindow, Qt::Key_Left);
+        QVERIFY(!places->homeOpen());
+        QTest::keyClick(quickWindow, Qt::Key_Right);
+        QTRY_VERIFY(places->homeOpen());
+        backend.navigate("/");
+        QTRY_COMPARE(backend.path(), QString("/"));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+        sidebar->setProperty("cursor", sidebar->property("homeLabelAt").toInt());
+        QTest::keyClick(quickWindow, Qt::Key_Right);
+        QTRY_COMPARE(backend.path(), home.path());
+        QVERIFY(places->homeOpen());
+    }
+
     void sidebarReordersPinsWithMouseAndKeyboard()
     {
         QTemporaryDir home;

@@ -140,6 +140,7 @@ QString volumeKeyFor(const Disk::Volume &volume) {
 
 Places::Places(const QString &home, QObject *parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_realHome(home.isEmpty()) {
+    m_homeOpen = !QFileInfo::exists(foldedPath());
     // Drives get plugged in and folders come and go: a gentle poll keeps
     // the sidebar honest without any background service.
     connect(&m_mounts, &QFutureWatcherBase::finished, this, &Places::mountsRead);
@@ -235,6 +236,26 @@ QString Places::legacyBookmarksPath() const {
 
 QString Places::hiddenPath() const {
     return configPath() + "/folio/hidden-in-home";
+}
+
+QString Places::foldedPath() const {
+    return configPath() + "/folio/home-folded";
+}
+
+void Places::setHomeOpen(bool open) {
+    if (open == m_homeOpen)
+        return;
+    m_homeOpen = open;
+    emit homeOpenChanged();
+    // Kept for the next time Folio opens; failing that, it's only this time.
+    if (open) {
+        QFile::remove(foldedPath());
+    } else {
+        QDir().mkpath(QFileInfo(foldedPath()).absolutePath());
+        QFile marker(foldedPath());
+        if (!marker.open(QIODevice::WriteOnly))
+            emit failed(tr("Couldn't save that Home is folded to %1.").arg(foldedPath()));
+    }
 }
 
 // A JSON array of names, so a name with any character in it (a newline

@@ -84,11 +84,15 @@ Rectangle {
     readonly property var pluginRows: plugins.sections.reduce((all, section) => all.concat(sectionRows(section)), [])
     // The system's drive first, then Home (its label) and its folders:
     // however many those are, the way to the root stays at the top.
-    readonly property var rows: [].concat([places.system, { path: places.home }], places.places, places.pinned,
+    // Home's folders, unless it's folded to its label (open where that
+    // isn't said).
+    readonly property bool homeOpen: places.homeOpen !== false
+    readonly property var homeFolders: homeOpen ? places.places : []
+    readonly property var rows: [].concat([places.system, { path: places.home }], homeFolders, places.pinned,
                                           places.views, places.devices, pluginRows)
     readonly property int homeLabelAt: 1
     readonly property int homeAt: 2
-    readonly property int pinnedAt: homeAt + places.places.length
+    readonly property int pinnedAt: homeAt + homeFolders.length
     readonly property int viewsAt: pinnedAt + places.pinned.length
     readonly property int devicesAt: viewsAt + places.views.length
     readonly property int pluginsAt: devicesAt + places.devices.length
@@ -134,13 +138,32 @@ Rectangle {
             flick.contentY = column.y + y + item.height - flick.height + fade.height
     }
 
+    // Home's label folds and unfolds as a tree's branch does: toward the
+    // files opens it, back folds it. Anywhere else, toward the files goes
+    // there.
+    function fold(open) {
+        places.homeOpen = open
+        if (!open && cursor > homeLabelAt && cursor < homeAt + places.places.length)
+            cursor = homeLabelAt
+    }
+    function forward() {
+        if (cursor === homeLabelAt && !homeOpen)
+            fold(true)
+        else
+            activate(cursor)
+    }
+    function back() {
+        if (cursor === homeLabelAt && homeOpen)
+            fold(false)
+    }
+
     Keys.onUpPressed: cursor = Math.max(0, cursor - 1)
     Keys.onDownPressed: cursor = Math.min(rows.length - 1, cursor + 1)
     Keys.onReturnPressed: (event) => { if (!openDriveMenu(event)) activate(cursor) }
     Keys.onEnterPressed: (event) => { if (!openDriveMenu(event)) activate(cursor) }
     // The way to the files: left, when mirrored.
-    Keys.onRightPressed: if (!LayoutMirroring.enabled) activate(cursor)
-    Keys.onLeftPressed: if (LayoutMirroring.enabled) activate(cursor)
+    Keys.onRightPressed: LayoutMirroring.enabled ? back() : forward()
+    Keys.onLeftPressed: LayoutMirroring.enabled ? forward() : back()
     Keys.onEscapePressed: finish()
     // A pinned folder is unpinned, a plugin's item taken off the sidebar.
     Keys.onDeletePressed: {
@@ -514,18 +537,47 @@ Rectangle {
             }
 
             // The section's label is home itself: click it, or pick it with
-            // the keyboard, to go there.
+            // the keyboard, to go there. The chevron beside it folds the
+            // folders under it away, and back, for a home with many.
             SectionLabel {
                 id: homeLabel
                 objectName: "homeLabel"
                 readonly property bool keyed: sidebar.activeFocus && sidebar.cursor === sidebar.homeLabelAt
+                readonly property real foldRoom: Math.round(22 * theme.textScale)
                 onKeyedChanged: if (keyed) sidebar.reveal(this)
                 text: qsTr("Home")
+                // Room for the chevron, after the word.
+                leftPadding: LayoutMirroring.enabled ? foldRoom : 0
+                rightPadding: LayoutMirroring.enabled ? 0 : foldRoom
                 color: sidebar.target.path === places.home ? theme.accent
                      : homeHover.hovered ? theme.foreground : theme.secondaryForeground
                 Accessible.role: Accessible.Button
                 HoverHandler { id: homeHover; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: sidebar.go(places.home) }
+                TapHandler {
+                    onTapped: (point) => {
+                        const x = point.position.x
+                        const onFold = homeLabel.LayoutMirroring.enabled ? x < homeLabel.foldRoom : x > homeLabel.width - homeLabel.foldRoom
+                        if (onFold)
+                            sidebar.fold(!sidebar.homeOpen)
+                        else
+                            sidebar.go(places.home)
+                    }
+                }
+                Glyph {
+                    id: homeFold
+                    objectName: "homeFold"
+                    name: "forward"
+                    size: 11
+                    stroke: 1.8
+                    color: homeLabel.color
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: LayoutMirroring.enabled ? Math.round((homeLabel.foldRoom - width) / 2)
+                                               : homeLabel.width - homeLabel.foldRoom + Math.round((homeLabel.foldRoom - width) / 2)
+                    // Pointing down when open; toward the words that follow
+                    // when folded.
+                    rotation: sidebar.homeOpen ? 90 : (LayoutMirroring.enabled ? 180 : 0)
+                    Behavior on rotation { NumberAnimation { duration: 120 } }
+                }
                 // The keyboard's outline, the width of the rows below.
                 Rectangle {
                     z: -1
@@ -542,7 +594,7 @@ Rectangle {
             }
             Repeater {
                 id: homeRows
-                model: places.places
+                model: sidebar.homeFolders
                 PlaceRow {
                     id: homeRow
                     required property var modelData
