@@ -27,7 +27,9 @@ FolioDialog {
     ]
 
     title: editing ? qsTr("Edit Server") : qsTr("Connect to Server")
-    cardWidth: 560
+    // Wide enough for the kinds of server side by side, in a monospaced
+    // font too; a narrow window puts the last ones on a line of their own.
+    cardWidth: 620
     spacing: 14
     visible: shown
     onScrimClicked: close()
@@ -109,13 +111,31 @@ FolioDialog {
     }
 
     // The kinds of server, one picked.
+    // On one line when they fit, stretched alike to the fields' width;
+    // otherwise as wide as they need, the rest on the next line.
     Flow {
+        id: kindRow
         Layout.fillWidth: true
         spacing: 6
+        readonly property var needed: {
+            let total = 0, shown = 0
+            for (let i = 0; i < kindButtons.count; ++i) {
+                const button = kindButtons.itemAt(i)
+                if (button && button.visible) {
+                    total += button.implicitWidth
+                    shown += 1
+                }
+            }
+            return { total: total + spacing * Math.max(0, shown - 1), shown: shown }
+        }
+        readonly property real extra: needed.shown > 1 && needed.total <= width
+                                      ? Math.floor((width - needed.total) / needed.shown) : 0
         Repeater {
+            id: kindButtons
             model: dialog.kinds
             PlainButton {
                 required property var modelData
+                width: implicitWidth + kindRow.extra
                 objectName: "kind-" + modelData.id
                 // Editing, it's that server: only its own kind shows.
                 visible: !dialog.editing || dialog.kind === modelData.id

@@ -4025,6 +4025,20 @@ private slots:
         QCOMPARE(dialog->property("kind").toString(), QString("smb"));
         QTRY_VERIFY(field("server")->hasActiveFocus());
         QCOMPARE(field("connect")->property("text").toString(), QString("Connect"));
+        // The kinds side by side, within the fields' width.
+        {
+            QQuickItem *server = field("server");
+            const qreal right = server->mapToScene(QPointF(server->width(), 0)).x();
+            qreal y = -1;
+            for (const char *kind : {"kind-smb", "kind-nfs", "kind-sftp", "kind-dav", "kind-ftp"}) {
+                QQuickItem *button = findVisibleItem(dialog, [&](QQuickItem *item) { return item->objectName() == kind; });
+                QVERIFY(button);
+                QVERIFY(button->mapToScene(QPointF(button->width(), 0)).x() <= right + 0.5);
+                if (y >= 0)
+                    QCOMPARE(button->y(), y);
+                y = button->y();
+            }
+        }
         // Server, user, folder, name, top to bottom, each with a glyph
         // saying what goes in it.
         const QStringList order{"server", "user", "folder", "label"};
