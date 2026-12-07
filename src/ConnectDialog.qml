@@ -149,11 +149,15 @@ FolioDialog {
             // is forgotten, so one kept with its password isn't mounted
             // from boot on as it was. GVfs's password is forgotten when the
             // kernel mounts it now, or it moved to another server, as Remove
-            // would; on the same one it still signs in.
+            // would; on the same one it still signs in. Left as it was
+            // when it can't be let go of (in use, say): connected again, its
+            // old mount would open with the old options.
             const old = editing.address
             const pane = backend
             const store = places
-            const then = () => {
+            const then = done => {
+                if (done === false)
+                    return
                 store.editServer(old, made.address, name, kernel)
                 if (kernelOn)
                     pane.connectKernel(made.address, kernel, name)

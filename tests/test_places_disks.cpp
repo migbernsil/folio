@@ -4261,9 +4261,11 @@ private slots:
                             === new URL(b.replace(/^\w+:/, "http:")).hostname
                     }
                 }
-                // What disconnectServer calls once the old mount is gone.
+                // What disconnectServer calls once the old mount is gone, or
+                // couldn't be let go of.
                 property var letGo: null
                 function finishLetGo() { const then = letGo; letGo = null; if (then) then() }
+                function failLetGo() { const then = letGo; letGo = null; if (then) then(false) }
                 ConnectDialog { id: dialog; objectName: "dialog"; anchors.fill: parent }
             }
         )", QUrl::fromLocalFile(sourceFolder() + "/ConnectDialogTest.qml"));
@@ -4459,6 +4461,18 @@ private slots:
         QTRY_COMPARE(kept.count(), 3);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://you@server:2222/srv"));
         Mounter::known().remove("sftp://you@server:2222/srv");
+
+        // Not let go of (in use, say): left as it was, neither changed nor
+        // connected to, as its old mount would open with the old options.
+        root->setProperty("edits", QStringList());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, server)));
+        field("folder")->setProperty("text", QString("data"));
+        QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
+        QCOMPARE(root->property("edits").toStringList(), QStringList{"disconnect sftp://me@server:2222/srv"});
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "failLetGo"));
+        QCoreApplication::processEvents();
+        QCOMPARE(root->property("edits").toStringList(), QStringList{"disconnect sftp://me@server:2222/srv"});
+        QCOMPARE(kept.count(), 3);
 
         // Moved to another server: the old one's password is forgotten,
         // not left in the keyring, as Remove would.

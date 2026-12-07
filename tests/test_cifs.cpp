@@ -227,7 +227,18 @@ private slots:
         QVERIFY(pidFile.open(QIODevice::ReadOnly));
         const pid_t sleeper = pidFile.readAll().trimmed().toInt();
         QVERIFY(sleeper > 0);
-        QTRY_VERIFY(::kill(sleeper, 0) != 0 && errno == ESRCH);
+        // Gone, or dead and waiting to be reaped: in a container whose first
+        // process doesn't reap, what it leaves stays a zombie.
+        const auto gone = [sleeper] {
+            if (::kill(sleeper, 0) != 0 && errno == ESRCH)
+                return true;
+            QFile stat(QStringLiteral("/proc/%1/stat").arg(sleeper));
+            if (!stat.open(QIODevice::ReadOnly))
+                return true;
+            const QByteArray line = stat.readAll();
+            return line.mid(line.lastIndexOf(')') + 2, 1) == "Z";
+        };
+        QTRY_VERIFY(gone());
     }
 
     void folioReadsTheChannelsTheServerGave()

@@ -658,20 +658,20 @@ void Places::removeServer(const QString &address) {
 }
 
 void Places::disconnectServer(const QString &address, const QJSValue &then) {
-    letGo(address, false, [then]() mutable {
+    letGo(address, false, [then](bool done) mutable {
         if (then.isCallable())
-            then.call();
+            then.call({QJSValue(done)});
     });
 }
 
 void Places::forgetServerPassword(const QString &address, const QJSValue &then) {
-    letGo(address, true, [then]() mutable {
+    letGo(address, true, [then](bool done) mutable {
         if (then.isCallable())
-            then.call();
+            then.call({QJSValue(done)});
     });
 }
 
-void Places::letGo(const QString &address, bool forget, std::function<void()> then) {
+void Places::letGo(const QString &address, bool forget, std::function<void(bool)> then) {
     QVariantMap kernel;
     for (const QVariant &row : m_network) {
         const QVariantMap server = row.toMap();
@@ -683,15 +683,17 @@ void Places::letGo(const QString &address, bool forget, std::function<void()> th
     }
     // A share the kernel mounted is let go of through folio-cifs, once
     // what it's doing for another share is done; `then` once this is,
-    // however it went.
+    // with whether it was.
     if (!kernel.isEmpty())
         letGoOfKernel(address, kernel, forget, std::move(then));
+    else if (then)
+        m_remote.disconnect(address, forget, [then = std::move(then)] { then(true); });
     else
-        m_remote.disconnect(address, forget, std::move(then));
+        m_remote.disconnect(address, forget);
 }
 
 void Places::letGoOfKernel(const QString &address, const QVariantMap &kernel, bool forget,
-                           std::function<void()> then) {
+                           std::function<void(bool)> then) {
     // One at a time: when it's free again, a turn each, in order.
     const auto whenFree = [this](std::function<void()> next) {
         auto *once = new QObject(this);
@@ -708,16 +710,24 @@ void Places::letGoOfKernel(const QString &address, const QVariantMap &kernel, bo
         });
         return;
     }
+    // Whatever fails from here until it's free again is this, as it's
+    // the only thing going.
+    auto *watch = new QObject(this);
+    auto done = std::make_shared<bool>(true);
+    connect(&m_kernel, &KernelShares::failed, watch, [done] { *done = false; });
     if (forget)
         m_kernel.forget(address, kernel);
     else
         m_kernel.disconnect(address, kernel);
-    if (!then)
-        return;
+    const auto report = [watch, done, then = std::move(then)] {
+        watch->deleteLater();
+        if (then)
+            then(*done);
+    };
     if (!m_kernel.busy())
-        then();
+        report();
     else
-        whenFree(std::move(then));
+        whenFree(report);
 }
 
 bool Places::isPinned(const QString &path) const {

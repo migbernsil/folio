@@ -612,6 +612,12 @@ void Backend::connectKernel(const QString &address, const QVariantMap &options, 
         setMessage(problem.isEmpty() ? tr("%1 isn't a Windows or Samba share.").arg(address) : problem);
         return;
     }
+    // One at a time: the share being mounted keeps its place, so it still
+    // opens and is saved when it's done.
+    if (m_kernelShares.busy()) {
+        setMessage(tr("Wait for the share being mounted to finish."));
+        return;
+    }
     m_kernelAddress = url;
     m_kernelName = name.trimmed();
     m_kernelOptions = options;

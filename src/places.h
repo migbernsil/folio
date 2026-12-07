@@ -178,7 +178,7 @@ private:
     void refreshPinned();
     void refreshNetwork();
     // Unmounts a server, forgetting its password too when `forget`.
-    void letGo(const QString &address, bool forget, std::function<void()> then = {});
+    void letGo(const QString &address, bool forget, std::function<void(bool)> then = {});
     QString bookmarksPath() const;
     QString legacyBookmarksPath() const;
     QString configPath() const;
@@ -196,7 +196,7 @@ private:
     // Shares mounted with the kernel's SMB client: disconnected and
     // forgotten through it, and their mounting followed.
     KernelShares m_kernel;
-    void letGoOfKernel(const QString &address, const QVariantMap &kernel, bool forget, std::function<void()> then);
+    void letGoOfKernel(const QString &address, const QVariantMap &kernel, bool forget, std::function<void(bool)> then);
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;
