@@ -44,11 +44,22 @@ Backend::Backend(const QString &home, QObject *parent)
     connect(&m_mounter, &Mounter::mounted, this, [this](const QString &folder) {
         setBusy({});
         if (m_mountKeep)
-            emit serverConnected(m_mountAddress, m_mountLabel);
+            emit serverConnected(m_mountAddress, m_mountLabel, {});
         // The mount's folder is known now, so the plugin's row can light up.
         if (m_plugins)
             m_plugins->mountsChanged();
         arrive(folder);
+    });
+    connect(&m_kernelShares, &KernelShares::mounted, this, [this](const QString &address, const QString &folder) {
+        if (address != m_kernelAddress)
+            return;
+        emit serverConnected(address, m_kernelName, m_kernelOptions);
+        m_kernelAddress.clear();
+        openKernelFolder(folder, m_kernelName.isEmpty() ? QFileInfo(folder).fileName() : m_kernelName);
+    });
+    connect(&m_kernelShares, &KernelShares::failed, this, [this](const QString &error) {
+        m_kernelAddress.clear();
+        setMessage(error);
     });
     connect(&m_mounter, &Mounter::failed, this, [this](const QString &error) {
         setBusy({});
@@ -332,7 +343,49 @@ void Backend::navigate(const QString &path, bool selectFirst) {
     go(path, true, selectFirst ? Arrival::First : Arrival::Unselected);
 }
 
+void Backend::openKernelFolder(const QString &folder, const QString &name) {
+    stopOpeningKernel();
+    const quint64 ticket = ++*m_kernelOpening;
+    m_kernelOpeningPending = true;
+    setBusy(tr("Opening %1…").arg(name));
+    // Its own threads, not Qt's shared pool: one stuck on a server that's
+    // gone holds up nothing else, nor Folio's quitting.
+    static QThreadPool *const probes = [] {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(4);
+        return pool;
+    }();
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, ticket, folder, name] {
+        watcher->deleteLater();
+        // Something else was opened meanwhile: that's where the user is.
+        if (ticket != m_kernelOpening->load())
+            return;
+        m_kernelOpeningPending = false;
+        setBusy({});
+        if (watcher->result())
+            navigate(folder);
+        else
+            setMessage(tr("Couldn't open %1: the server didn't answer.").arg(name));
+    });
+    watcher->setFuture(QtConcurrent::run(probes, [probe = m_kernelProbe, folder, latest = m_kernelOpening, ticket] {
+        // Gone past already, before its turn came.
+        if (latest->load() != ticket)
+            return false;
+        return probe(folder);
+    }));
+}
+
+void Backend::stopOpeningKernel() {
+    if (!m_kernelOpeningPending)
+        return;
+    ++*m_kernelOpening;
+    m_kernelOpeningPending = false;
+    setBusy({});
+}
+
 bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
+    stopOpeningKernel();
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.
@@ -521,7 +574,7 @@ void Backend::mount(const QString &url, const QString &name, bool verified, bool
     const QString folder = Mounter::destinationFor(url);
     if (!folder.isEmpty() && QFileInfo::exists(folder)) {
         if (keep)
-            emit serverConnected(url, label);
+            emit serverConnected(url, label, {});
         arrive(folder);
         return;
     }
@@ -550,6 +603,19 @@ void Backend::connectTo(const QString &address, const QString &name) {
     }
     if (!m_mounter.busy())
         mount(url, name.trimmed().isEmpty() ? QUrl(url).host() : name.trimmed(), false, true, name.trimmed());
+}
+
+void Backend::connectKernel(const QString &address, const QVariantMap &options, const QString &name) {
+    QString problem;
+    const QString url = serverAddress(address, &problem);
+    if (url.isEmpty() || QUrl(url).scheme() != "smb") {
+        setMessage(problem.isEmpty() ? tr("%1 isn't a Windows or Samba share.").arg(address) : problem);
+        return;
+    }
+    m_kernelAddress = url;
+    m_kernelName = name.trimmed();
+    m_kernelOptions = options;
+    m_kernelShares.open(url, options);
 }
 
 QVariantMap Backend::serverFromFields(const QString &kind, const QString &server, const QString &folder,
@@ -987,6 +1053,8 @@ bool Backend::askPlugins() {
 }
 
 Backend::~Backend() {
+    // A share still being looked at is let be; its answer, dropped.
+    ++*m_kernelOpening;
     liveBackends().removeOne(this);
     // Cancel any queued details reads, archive listings, or plugin details
     // commands before they start work for a window that is going away.

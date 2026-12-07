@@ -12,7 +12,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSemaphore>
 #include <QSignalSpy>
+#include <QTimer>
 #include <QUuid>
 
 #include <sys/stat.h>
@@ -2349,7 +2351,7 @@ private slots:
             auto *userField = findChildProp(dialog, "placeholderText", QStringLiteral("User"));
             auto *domainField = findChildProp(dialog, "placeholderText", QStringLiteral("Domain or workgroup"));
             auto *passwordField = findChildProp(dialog, "placeholderText", QStringLiteral("Password"));
-            auto *rememberBox = findChildProp(dialog, "text", QStringLiteral("Remember the password in the keyring"), true);
+            auto *rememberBox = findChildProp(dialog, "text", QStringLiteral("Remember credentials (auto mounts on first access)"), true);
             QVERIFY(userField && domainField && passwordField && rememberBox);
             QCOMPARE(userField->property("text").toString(), user);
             QCOMPARE(domainField->property("text").toString(), domain);
@@ -2372,7 +2374,7 @@ private slots:
             checkOpen(host, QStringLiteral("alice"), QStringLiteral("CORP"));
             // Kept in the keyring only when asked for, this time.
             auto *remember = findChildProp(host.loader->property("item").value<QQuickItem *>(), "text",
-                                           QStringLiteral("Remember the password in the keyring"), true);
+                                           QStringLiteral("Remember credentials (auto mounts on first access)"), true);
             QVERIFY(remember);
             remember->setProperty("checked", true);
             for (const char ch : QByteArrayLiteral("s3cr3t"))
@@ -3688,6 +3690,37 @@ private slots:
         QCOMPARE(again.network().size(), 1);
         QCOMPARE(again.pinned().size(), 1);
 
+        // A share the kernel mounts keeps its options, said in its row
+        // and read back by the next Folio; set again, they change; a name
+        // alone leaves them be.
+        const QVariantMap options{{"version", "3.0"}, {"seal", true}};
+        places.keepServer("smb://files/data", {}, options);
+        const auto row = [&](const Places &from, const QString &address) {
+            for (const QVariant &r : from.network())
+                if (r.toMap().value("address") == address)
+                    return r.toMap();
+            return QVariantMap();
+        };
+        QCOMPARE(row(places, "smb://files/data").value("kernel").toMap(), options);
+        QCOMPARE(row(places, "smb://files/data").value("kind").toString(), QString("SMB, kernel"));
+        // Not mounted, nor kept by the system: nothing to open yet.
+        QVERIFY(row(places, "smb://files/data").value("path").toString().isEmpty());
+        {
+            Places reread(home.path());
+            QCOMPARE(row(reread, "smb://files/data").value("kernel").toMap(), options);
+        }
+        const QVariantMap hard{{"version", "3.0"}, {"hard", true}};
+        places.keepServer("smb://files/data", {}, hard);
+        QCOMPARE(row(places, "smb://files/data").value("kernel").toMap(), hard);
+        places.keepServer("smb://files/data", "Data");
+        QCOMPARE(row(places, "smb://files/data").value("kernel").toMap(), hard);
+        // Edited to be mounted through GVfs again: no options left.
+        places.editServer("smb://files/data", "smb://files/data", "Data");
+        QVERIFY(row(places, "smb://files/data").value("kernel").toMap().isEmpty());
+        QCOMPARE(row(places, "smb://files/data").value("kind").toString(), QString("SMB"));
+        places.removeServer("smb://files/data");
+        QCOMPARE(names(), (QStringList{"Both"}));
+
         // Named by the address alone: its last folder, else the host.
         QCOMPARE(Places::serverName("smb://nas/My%20Photos/"), QString("My Photos"));
         QCOMPARE(Places::serverName("smb://nas/share/2025"), QString("2025"));
@@ -3979,6 +4012,216 @@ private slots:
         QCOMPARE(kept.count(), 2);
         QVERIFY(!backend.message().isEmpty());
         Mounter::known().remove("smb://nas/share");
+    }
+
+    void kernelSharesOpenWithoutHoldingUpTheWindow()
+    {
+        // A kept share is an automount: with its server away, looking at
+        // it waits out the mount's timeout. That's done off the window's
+        // thread, which goes on answering, and the folder opens once it
+        // answers.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("share/sub"));
+        const QString share = home.filePath("share");
+        const QString other = home.filePath("share/sub");
+        Backend backend(home.path());
+        QSemaphore answer;
+        backend.m_kernelProbe = [&answer](const QString &folder) {
+            answer.acquire();
+            return QFileInfo(folder).isDir();
+        };
+        const auto release = qScopeGuard([&] { answer.release(8); });
+        QSignalSpy kept(&backend, &Backend::serverConnected);
+        backend.navigate(home.path());
+        QTRY_COMPARE(backend.path(), home.path());
+
+        backend.m_kernelAddress = "smb://nas/data";
+        backend.m_kernelName = "Data";
+        emit backend.m_kernelShares.mounted("smb://nas/data", share);
+        QCOMPARE(kept.count(), 1);
+        QCOMPARE(backend.busy(), QString("Opening Data…"));
+        // The window goes on: a timer still fires, and it's still at home.
+        bool ticked = false;
+        QTimer::singleShot(10, [&] { ticked = true; });
+        QTRY_VERIFY(ticked);
+        QCOMPARE(backend.path(), home.path());
+        answer.release();
+        QTRY_COMPARE(backend.path(), share);
+        QVERIFY(backend.busy().isEmpty());
+
+        // Gone elsewhere meanwhile: that's where it stays.
+        backend.m_kernelAddress = "smb://nas/data";
+        emit backend.m_kernelShares.mounted("smb://nas/data", share);
+        QVERIFY(!backend.busy().isEmpty());
+        backend.navigate(other);
+        QTRY_COMPARE(backend.path(), other);
+        QVERIFY(backend.busy().isEmpty());
+        answer.release();
+        QTest::qWait(100);
+        QCOMPARE(backend.path(), other);
+
+        // Not answering as a folder: said, and nowhere gone.
+        backend.m_kernelProbe = [](const QString &) { return false; };
+        backend.m_kernelAddress = "smb://nas/data";
+        emit backend.m_kernelShares.mounted("smb://nas/data", share);
+        QTRY_VERIFY(backend.busy().isEmpty());
+        QCOMPARE(backend.path(), other);
+        QCOMPARE(backend.message(), QString("Couldn't open Data: the server didn't answer."));
+    }
+
+    void connectDialogMountsSharesWithTheKernelWhenAsked()
+    {
+        QTemporaryDir home;
+        Theme theme(home.filePath("theme"));
+        Translator translator(home.filePath("language"), home.path());
+        Backend realBackend(home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("realBackend", &realBackend);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                width: 700; height: 700; visible: true
+                property var calls: []
+                function note(text) { calls = calls.concat([text]) }
+                // The real one's reading of fields, its connecting noted.
+                property QtObject backend: QtObject {
+                    function fieldsFromAddress(a) { return realBackend.fieldsFromAddress(a) }
+                    function serverFromFields(k, s, f, u, sc) { return realBackend.serverFromFields(k, s, f, u, sc) }
+                    function serverAddress(a) { return realBackend.serverAddress(a) }
+                    function connectTo(a, n) { win.note("gvfs " + a) }
+                    function connectKernel(a, o, n) { win.note("kernel " + a + " " + JSON.stringify(o)) }
+                }
+                property var letGo: null
+                property QtObject places: QtObject {
+                    function editServer(a, b, n, k) { win.note("edit " + b + " " + JSON.stringify(k)) }
+                    function disconnectServer(a, then) { win.note("disconnect " + a); win.letGo = then }
+                    function forgetServerPassword(a, then) { win.note("forget " + a); win.letGo = then }
+                    function sameSignIn(a, b) { return a.split("/")[2] === b.split("/")[2] }
+                }
+                function finishLetGo() { const then = letGo; letGo = null; if (then) then() }
+                ConnectDialog { id: dialog; objectName: "dialog"; anchors.fill: parent }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ConnectKernelTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *dialog = root->findChild<QQuickItem *>("dialog");
+        QVERIFY(dialog);
+        const auto item = [&](const QString &name) {
+            return findVisibleItem(dialog, [&](QQuickItem *i) { return i->objectName() == name; });
+        };
+        const auto calls = [&] { return root->property("calls").toStringList(); };
+
+        // Offered for Windows and Samba alone; its options once it's chosen.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, QVariant())));
+        QVERIFY(item("useKernel"));
+        QVERIFY(!item("seal") && !item("channels") && !item("hard") && !item("version-3.0"));
+        QVERIFY(QMetaObject::invokeMethod(dialog, "choose", Q_ARG(QVariant, QString("sftp"))));
+        QVERIFY(!item("useKernel"));
+        QVERIFY(QMetaObject::invokeMethod(dialog, "choose", Q_ARG(QVariant, QString("smb"))));
+        QVERIFY(QMetaObject::invokeMethod(item("useKernel"), "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(item("useKernel"), "toggled"));
+        QTRY_VERIFY(item("seal") && item("channels") && item("hard") && item("version-3.0"));
+        // One connection unless more are asked for.
+        QCOMPARE(item("channels")->property("text").toString(), QString("1"));
+        // No more than 16 can be typed: what would go past it doesn't go in.
+        {
+            QQuickItem *channels = item("channels");
+            channels->setProperty("text", QString());
+            channels->forceActiveFocus();
+            QTRY_VERIFY(channels->hasActiveFocus());
+            for (const char c : QByteArray("20"))
+                QTest::keyClick(window, c);
+            QCOMPARE(channels->property("text").toString(), QString("2"));
+            channels->setProperty("text", QString());
+            // 0 and the 7 of 17 don't go in; the 1 and the 0 of 10 do.
+            for (const char c : QByteArray("0170"))
+                QTest::keyClick(window, c);
+            QCOMPARE(channels->property("text").toString(), QString("10"));
+            channels->setProperty("text", QString());
+            for (const char c : QByteArray("16"))
+                QTest::keyClick(window, c);
+            QCOMPARE(channels->property("text").toString(), QString("16"));
+            channels->setProperty("text", QString("1"));
+        }
+
+        // Connect: mounted by the kernel, with the options chosen.
+        dialog->findChild<QQuickItem *>("server")->setProperty("text", QString("nas"));
+        dialog->findChild<QQuickItem *>("folder")->setProperty("text", QString("data"));
+        QVERIFY(QMetaObject::invokeMethod(item("version-3.0"), "clicked"));
+        item("seal")->setProperty("checked", true);
+        item("channels")->setProperty("text", QString("4"));
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        QCOMPARE(calls(), QStringList{R"(kernel smb://nas/data {"version":"3.0","seal":true,"channels":4,"hard":false})"});
+
+        // SMB 2.1 can't encrypt or use several channels: not asked of it.
+        root->setProperty("calls", QStringList());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, QVariant())));
+        dialog->findChild<QQuickItem *>("server")->setProperty("text", QString("nas"));
+        dialog->findChild<QQuickItem *>("folder")->setProperty("text", QString("data"));
+        dialog->setProperty("useKernel", true);
+        QTRY_VERIFY(item("version-2.1"));
+        QVERIFY(QMetaObject::invokeMethod(item("version-2.1"), "clicked"));
+        item("seal")->setProperty("checked", true);
+        item("channels")->setProperty("text", QString("8"));
+        QVERIFY(!item("seal")->isEnabled());
+        QVERIFY(!item("channels")->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        QCOMPARE(calls(), QStringList{R"(kernel smb://nas/data {"version":"2.1","seal":false,"channels":1,"hard":false})"});
+
+        // Edit…: its options as kept; changed, the old mount is forgotten
+        // (a kept one would otherwise be mounted from boot on as it was),
+        // then it's mounted again.
+        root->setProperty("calls", QStringList());
+        const QVariant kernelServer = QVariantMap{{"address", "smb://nas/data"}, {"name", "data"},
+                                                  {"kernel", QVariantMap{{"version", "3.0"}, {"seal", true}}}};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, kernelServer)));
+        QVERIFY(dialog->property("useKernel").toBool());
+        QCOMPARE(dialog->property("version").toString(), QString("3.0"));
+        QVERIFY(item("seal")->property("checked").toBool());
+        item("hard")->setProperty("checked", true);
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        const QString changed = R"({"version":"3.0","seal":true,"channels":1,"hard":true})";
+        QCOMPARE(calls(), QStringList{"forget smb://nas/data"});
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(calls(), QStringList({"forget smb://nas/data", "edit smb://nas/data " + changed,
+                                       "kernel smb://nas/data " + changed}));
+
+        // Back to GVfs: forgotten by the kernel, connected through GVfs.
+        root->setProperty("calls", QStringList());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, kernelServer)));
+        item("useKernel")->setProperty("checked", false);
+        dialog->setProperty("useKernel", false);
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        QCOMPARE(calls(), QStringList{"forget smb://nas/data"});
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(calls(), QStringList({"forget smb://nas/data", "edit smb://nas/data {}", "gvfs smb://nas/data"}));
+
+        // From GVfs to the kernel: GVfs's password forgotten too, not left
+        // in the keyring to sign in with were it added through GVfs again.
+        root->setProperty("calls", QStringList());
+        const QVariant gvfsServer = QVariantMap{{"address", "smb://nas/data"}, {"name", "data"}};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, gvfsServer)));
+        QVERIFY(!dialog->property("useKernel").toBool());
+        dialog->setProperty("useKernel", true);
+        QTRY_VERIFY(item("version-3.1.1"));
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        QCOMPARE(calls(), QStringList{"forget smb://nas/data"});
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(calls().size(), 3);
+        QVERIFY(calls().at(2).startsWith("kernel smb://nas/data "));
+
+        // A name alone is only saved, its options kept.
+        root->setProperty("calls", QStringList());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, kernelServer)));
+        dialog->findChild<QQuickItem *>("label")->setProperty("text", QString("Data"));
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QQuickItem *>("connect"), "clicked"));
+        QCOMPARE(calls(), QStringList{R"(edit smb://nas/data {"version":"3.0","seal":true,"channels":1,"hard":false})"});
     }
 
     void connectDialogFillsInAddressesAndConnects()

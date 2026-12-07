@@ -12,6 +12,7 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "kernelshares.h"
 #include "remotemounts.h"
 
 struct Disk;
@@ -20,6 +21,9 @@ struct FolioBookmark {
     QString uri;
     QString localPath;
     QString label;
+    // A Windows or Samba share mounted with the kernel's SMB client: its
+    // options (KernelShares). Empty for everything else.
+    QVariantMap kernel;
 };
 
 // The sidebar's own rows: the user's places, pinned folders, views and
@@ -66,11 +70,15 @@ public:
     // Servers live in the same bookmark file as pins, as the remote
     // addresses Nautilus and the GTK file dialogs keep there. One connected
     // to by address is kept once it's mounted (`name` empty for its own);
-    // keeping it again changes nothing but a name given. Saving failing
-    // says so (failed).
-    Q_INVOKABLE void keepServer(const QString &address, const QString &name = {});
-    // Changes a kept server's address or name, where it is in the list.
-    Q_INVOKABLE void editServer(const QString &address, const QString &newAddress, const QString &name);
+    // keeping it again changes nothing but a name given, or, for a share
+    // mounted with the kernel's SMB client, its `kernel` options. Saving
+    // failing says so (failed).
+    Q_INVOKABLE void keepServer(const QString &address, const QString &name = {},
+                                const QVariantMap &kernel = QVariantMap());
+    // Changes a kept server's address, name or kernel options (none: it's
+    // mounted through GVfs), where it is in the list.
+    Q_INVOKABLE void editServer(const QString &address, const QString &newAddress, const QString &name,
+                                const QVariantMap &kernel = QVariantMap());
     // Whatever shows a folder on it leaves, and it's unmounted; a password
     // kept in the keyring stays, so connecting again doesn't ask.
     // `then`, a function, is called once it's let go of (or wasn't
@@ -185,6 +193,10 @@ private:
     bool m_realHome;
     QVariantList m_places, m_pinned, m_network, m_views, m_devices;
     RemoteMounts m_remote;
+    // Shares mounted with the kernel's SMB client: disconnected and
+    // forgotten through it, and their mounting followed.
+    KernelShares m_kernel;
+    void letGoOfKernel(const QString &address, const QVariantMap &kernel, bool forget, std::function<void()> then);
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;

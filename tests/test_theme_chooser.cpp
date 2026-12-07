@@ -1837,6 +1837,17 @@ private slots:
             QTest::keyClick(window, Qt::Key_Escape);
             QTRY_VERIFY(!pane->property("asking").toBool());
 
+            // So does the kernel's SMB client asking for a password: Return
+            // is the prompt's, not the folder view's.
+            auto *paneBackend = pane->property("paneBackend").value<Backend *>();
+            QVERIFY(paneBackend);
+            paneBackend->kernelShares()->m_prompt = QStringLiteral("Sign in to data on nas.");
+            paneBackend->kernelShares()->setAsking(true);
+            QTRY_VERIFY(pane->property("asking").toBool());
+            QVERIFY(pane->property("modalOpen").toBool());
+            paneBackend->kernelShares()->setAsking(false);
+            QTRY_VERIFY(!pane->property("asking").toBool());
+
             closeAndFlush(window);
         }
 

@@ -84,6 +84,7 @@ FocusScope {
     readonly property bool asking: (!!dialogLoader.item && dialogLoader.item.visible)
                                 || !!fileOps.clash.name
                                 || backend.mounter.asking
+                                || backend.kernelShares.asking
     onAskingChanged: if (!asking) focusView()
     function showFileMenu(item, folder, anchor, at, openedWithShift) {
         fileMenuLoader.active = true
@@ -362,7 +363,7 @@ FocusScope {
     // it's mounted.
     Connections {
         target: backend
-        function onServerConnected(address, name) { places.keepServer(address, name) }
+        function onServerConnected(address, name, kernel) { places.keepServer(address, name, kernel) }
     }
     Connections {
         target: fileOps
@@ -987,7 +988,7 @@ FocusScope {
     // creating hidden dialog trees. Closing hands the keyboard back via onAskingChanged.
     Loader {
         anchors.fill: parent
-        active: backend.mounter.asking
+        active: backend.mounter.asking || backend.kernelShares.asking
         visible: active
         source: "MountPrompt.qml"
     }

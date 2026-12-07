@@ -9,7 +9,10 @@ import QtQuick.Layouts
 FolioDialog {
     id: prompt
 
-    readonly property var mounter: backend.mounter
+    // GVfs's, or the kernel's for a Windows or Samba share mounted with it:
+    // both ask the same way.
+    readonly property var mounter: backend.kernelShares && backend.kernelShares.asking ? backend.kernelShares
+                                                                                         : backend.mounter
     readonly property bool question: mounter.choices.length > 0
 
     title: question ? qsTr("Check the server") : qsTr("Sign in")
@@ -95,7 +98,9 @@ FolioDialog {
         id: rememberBox
         visible: !prompt.question && prompt.mounter.canRemember
         Layout.fillWidth: true
-        text: qsTr("Remember the password in the keyring")
+        // GVfs's, kept in the keyring, or the kernel's, kept by the system: from
+        // here, both mount the next time without asking.
+        text: qsTr("Remember credentials (auto mounts on first access)")
     }
     // GVfs asking again, after the server turned the last answer down: said
     // above the buttons, ending where they end, in room kept for it so the

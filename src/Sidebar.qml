@@ -61,7 +61,12 @@ Rectangle {
     }
     // A server kept: its folder when it's mounted, or connected to first.
     function openServer(server) {
-        if (server.path)
+        // A share the kernel mounts is opened through it even when it's
+        // mounted, or kept and so mounted on the way in: looked at off the
+        // window's thread, which a server that's gone away would hold up.
+        if (server.kernel && Object.keys(server.kernel).length > 0)
+            target.connectKernel(server.address, server.kernel, server.name)
+        else if (server.path)
             go(server.path)
         else
             target.connectTo(server.address)
@@ -661,6 +666,7 @@ Rectangle {
                     text: modelData.name
                     glyph: disconnect.visible ? "" : modelData.icon
                     detail: modelData.kind + " · " + modelData.host
+                            + (modelData.channels ? " · " + modelData.channels : "")
                     active: sidebar.inside(modelData.mount)
                     onClicked: sidebar.openServer(modelData)
                     TapHandler {

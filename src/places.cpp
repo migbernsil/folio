@@ -154,6 +154,13 @@ Places::Places(const QString &home, QObject *parent)
     connect(&m_remote, &RemoteMounts::failed, this, [this](const QString &name, const QString &error) {
         emit failed(tr("Couldn't disconnect %1: %2").arg(name, error));
     });
+    connect(&m_kernel, &KernelShares::changed, this, [this] {
+        const QVariantList network = m_network;
+        refreshNetwork();
+        if (m_network != network)
+            emit changed();
+    });
+    connect(&m_kernel, &KernelShares::failed, this, &Places::failed);
     connect(&m_remote, &RemoteMounts::forgetFailed, this, [this](const QString &error) {
         emit failed(tr("Couldn't forget the password: %1").arg(error));
     });
@@ -410,7 +417,9 @@ QList<FolioBookmark> Places::readBookmarks(bool *ok, bool *fromLegacy) const {
                 *ok = false;
             return {};
         }
-        const FolioBookmark entry = makeBookmark(object.value(QStringLiteral("uri")).toString(), labelValue.toString());
+        FolioBookmark entry = makeBookmark(object.value(QStringLiteral("uri")).toString(), labelValue.toString());
+        if (object.value(QStringLiteral("kernel")).isObject() && entry.localPath.isEmpty())
+            entry.kernel = object.value(QStringLiteral("kernel")).toObject().toVariantMap();
         if (entry.uri.isEmpty()) {
             if (ok)
                 *ok = false;
@@ -427,8 +436,12 @@ bool Places::writeBookmarks(const QList<FolioBookmark> &bookmarks) {
     if (!file.open(QIODevice::WriteOnly))
         return false;
     QJsonArray array;
-    for (const FolioBookmark &bookmark : bookmarks)
-        array << QJsonObject{{QStringLiteral("uri"), bookmark.uri}, {QStringLiteral("label"), bookmark.label}};
+    for (const FolioBookmark &bookmark : bookmarks) {
+        QJsonObject object{{QStringLiteral("uri"), bookmark.uri}, {QStringLiteral("label"), bookmark.label}};
+        if (!bookmark.kernel.isEmpty())
+            object.insert(QStringLiteral("kernel"), QJsonObject::fromVariantMap(bookmark.kernel));
+        array << object;
+    }
     file.write(QJsonDocument(array).toJson(QJsonDocument::Indented));
     return file.commit();
 }
@@ -521,16 +534,32 @@ void Places::refreshNetwork() {
     QVariantList network;
     for (const FolioBookmark &server : servers) {
         const QUrl url(server.uri);
-        const RemoteMounts::Found where = mounted.value(server.uri);
+        RemoteMounts::Found where = mounted.value(server.uri);
+        QString kind = serverKind(url.scheme());
+        QString channels;
+        // A share the kernel mounts is lit when it's mounted, and opens
+        // straight away when it's kept too (mounted on the way in).
+        if (!server.kernel.isEmpty()) {
+            kind = tr("SMB, kernel");
+            const bool isMounted = KernelShares::isMounted(server.uri);
+            where.root = isMounted ? KernelShares::mountPoint(server.uri) : QString();
+            where.folder = isMounted || KernelShares::kept(server.uri) ? KernelShares::folderFor(server.uri) : QString();
+            // Asked for more than one connection: how many the server gave.
+            if (isMounted && server.kernel.value("channels").toInt() > 1) {
+                if (const int got = KernelShares::channels(server.uri))
+                    channels = tr("%Ln channels", nullptr, got);
+            }
+        }
         network << QVariantMap{{"name", server.label.isEmpty() ? serverName(server.uri) : server.label},
-                               {"address", server.uri}, {"kind", serverKind(url.scheme())},
+                               {"address", server.uri}, {"kind", kind},
                                {"host", url.host()}, {"icon", "server"},
-                               {"mount", where.root}, {"path", where.folder}};
+                               {"mount", where.root}, {"path", where.folder}, {"kernel", server.kernel},
+                               {"channels", channels}};
     }
     m_network = network;
 }
 
-void Places::keepServer(const QString &address, const QString &name) {
+void Places::keepServer(const QString &address, const QString &name, const QVariantMap &kernel) {
     const QUrl url(address);
     if (url.host().isEmpty() || serverKind(url.scheme()).isEmpty())
         return;
@@ -545,11 +574,23 @@ void Places::keepServer(const QString &address, const QString &name) {
         return b.localPath.isEmpty() && sameServer(b.uri, address);
     });
     if (kept != bookmarks.end()) {
-        if (label.isEmpty() || kept->label == label)
+        const bool relabel = !label.isEmpty() && kept->label != label;
+        const bool rekernel = !kernel.isEmpty() && kept->kernel != kernel;
+        if (!relabel && !rekernel) {
+            // Kept as it was, but just mounted: its row is lit now, not when
+            // the mount table is next looked at.
+            const QVariantList network = m_network;
+            refreshNetwork();
+            if (m_network != network)
+                emit changed();
             return;
-        kept->label = label;
+        }
+        if (relabel)
+            kept->label = label;
+        if (rekernel)
+            kept->kernel = kernel;
     } else {
-        bookmarks << FolioBookmark{address, {}, label};
+        bookmarks << FolioBookmark{address, {}, label, kernel};
     }
     if (!writeBookmarks(bookmarks)) {
         emit failed(tr("Couldn't save the server to %1.").arg(bookmarksPath()));
@@ -559,7 +600,8 @@ void Places::keepServer(const QString &address, const QString &name) {
     emit changed();
 }
 
-void Places::editServer(const QString &address, const QString &newAddress, const QString &name) {
+void Places::editServer(const QString &address, const QString &newAddress, const QString &name,
+                        const QVariantMap &kernel) {
     const QUrl url(newAddress);
     if (url.host().isEmpty() || serverKind(url.scheme()).isEmpty())
         return;
@@ -576,7 +618,7 @@ void Places::editServer(const QString &address, const QString &newAddress, const
         return;
     // Its own name again is no name of its own.
     const QString label = name.trimmed() == serverName(newAddress) ? QString() : name.trimmed();
-    bookmarks[at] = FolioBookmark{newAddress, {}, label};
+    bookmarks[at] = FolioBookmark{newAddress, {}, label, kernel};
     // Changed where it is in the list; any other entry for the old address
     // or the new one (another server kept already) goes.
     for (qsizetype i = bookmarks.size() - 1; i >= 0; --i)
@@ -630,12 +672,52 @@ void Places::forgetServerPassword(const QString &address, const QJSValue &then) 
 }
 
 void Places::letGo(const QString &address, bool forget, std::function<void()> then) {
+    QVariantMap kernel;
     for (const QVariant &row : m_network) {
         const QVariantMap server = row.toMap();
-        if (sameServer(server.value("address").toString(), address) && !server.value("mount").toString().isEmpty())
+        if (!sameServer(server.value("address").toString(), address))
+            continue;
+        if (!server.value("mount").toString().isEmpty())
             leave(server.value("mount").toString());
+        kernel = server.value("kernel").toMap();
     }
-    m_remote.disconnect(address, forget, std::move(then));
+    // A share the kernel mounted is let go of through folio-cifs, once
+    // what it's doing for another share is done; `then` once this is,
+    // however it went.
+    if (!kernel.isEmpty())
+        letGoOfKernel(address, kernel, forget, std::move(then));
+    else
+        m_remote.disconnect(address, forget, std::move(then));
+}
+
+void Places::letGoOfKernel(const QString &address, const QVariantMap &kernel, bool forget,
+                           std::function<void()> then) {
+    // One at a time: when it's free again, a turn each, in order.
+    const auto whenFree = [this](std::function<void()> next) {
+        auto *once = new QObject(this);
+        connect(&m_kernel, &KernelShares::busyChanged, once, [this, once, next] {
+            if (m_kernel.busy())
+                return;
+            once->deleteLater();
+            next();
+        });
+    };
+    if (m_kernel.busy()) {
+        whenFree([this, address, kernel, forget, then]() mutable {
+            letGoOfKernel(address, kernel, forget, std::move(then));
+        });
+        return;
+    }
+    if (forget)
+        m_kernel.forget(address, kernel);
+    else
+        m_kernel.disconnect(address, kernel);
+    if (!then)
+        return;
+    if (!m_kernel.busy())
+        then();
+    else
+        whenFree(std::move(then));
 }
 
 bool Places::isPinned(const QString &path) const {

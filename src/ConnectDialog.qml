@@ -7,6 +7,8 @@ import QtQuick.Layouts
 // server field fills the rest in. Connecting mounts it through GVfs, which
 // asks for a password when it needs one, and keeps it in the sidebar once
 // it's mounted. From a kept server's Edit…, the same fields change it.
+// A Windows or Samba share can be mounted with the kernel's SMB client
+// instead (KernelShares), with a few options of its own.
 FolioDialog {
     id: dialog
 
@@ -18,6 +20,34 @@ FolioDialog {
     // was; empty for one made from the fields alone.
     property string scheme: ""
     property string problem: ""
+    // Mounted with the kernel's SMB client, and how.
+    property bool useKernel: false
+    property string version: "3.1.1"
+    readonly property var versions: [
+        { id: "3.1.1", label: "SMB 3.1.1" },
+        { id: "3.0", label: "SMB 3.0" },
+        { id: "2.1", label: "SMB 2.1" },
+        { id: "default", label: qsTr("Negotiated") }
+    ]
+    readonly property bool kernelShown: kind === "smb" && useKernel
+    function kernelOptions() {
+        if (!kernelShown)
+            return ({})
+        // Encryption and multichannel need SMB 3: not asked of 2.1.
+        const three = version !== "2.1"
+        // Left empty or out of range: as near as it can be, one by default.
+        const channels = Math.min(16, Math.max(1, parseInt(channelsField.text, 10) || 1))
+        return { version: version, seal: three && sealBox.checked, channels: three ? channels : 1,
+                 hard: hardBox.checked }
+    }
+    // Kept options with what's left out filled in, to compare with the
+    // dialog's own; none for a server GVfs mounts.
+    function fullOptions(kernel) {
+        if (!kernel || Object.keys(kernel).length === 0)
+            return ({})
+        return { version: kernel.version || "3.1.1", seal: kernel.seal === true, channels: kernel.channels || 1,
+                 hard: kernel.hard === true }
+    }
     readonly property var kinds: [
         { id: "smb", label: qsTr("Windows or Samba") },
         { id: "nfs", label: "NFS" },
@@ -45,6 +75,12 @@ FolioDialog {
         folder.text = fields.folder || ""
         user.text = fields.user || ""
         label.text = editing ? editing.name : ""
+        const kernel = editing && editing.kernel ? editing.kernel : ({})
+        useKernel = Object.keys(kernel).length > 0
+        version = kernel.version || "3.1.1"
+        sealBox.checked = kernel.seal === true
+        channelsField.text = String(kernel.channels || 1)
+        hardBox.checked = kernel.hard === true
         shown = true
         host.forceActiveFocus()
     }
@@ -95,28 +131,41 @@ FolioDialog {
         // does. A new name alone is only saved.
         const moved = editing && backend.serverAddress(editing.address) !== made.address
         const name = label.text
+        const kernel = kernelOptions()
+        const kernelOn = Object.keys(kernel).length > 0
+        const wasKernel = !!editing && !!editing.kernel && Object.keys(editing.kernel).length > 0
+        // Mounted another way, or with other options, is mounted again.
+        const remount = !!editing && JSON.stringify(fullOptions(editing.kernel)) !== JSON.stringify(kernel)
         if (!editing) {
-            backend.connectTo(made.address, name)
-        } else if (moved) {
-            // Let go of first, while its row still says where it's mounted,
-            // so every pane on it leaves; then changed, and connected to:
-            // the same share as another user would otherwise open the old
-            // mount on its way out. Moved to another server, the old one's
-            // password is forgotten, as Remove would; on the same one it
-            // still signs in.
+            if (kernelOn)
+                backend.connectKernel(made.address, kernel, name)
+            else
+                backend.connectTo(made.address, name)
+        } else if (moved || remount) {
+            // Let go of first, while its row still says where it's mounted
+            // and how, so every pane on it leaves; then changed, and
+            // connected to: the same share as another user would otherwise
+            // open the old mount on its way out. A share the kernel mounted
+            // is forgotten, so one kept with its password isn't mounted
+            // from boot on as it was. GVfs's password is forgotten when the
+            // kernel mounts it now, or it moved to another server, as Remove
+            // would; on the same one it still signs in.
             const old = editing.address
             const pane = backend
             const store = places
             const then = () => {
-                store.editServer(old, made.address, name)
-                pane.connectTo(made.address, name)
+                store.editServer(old, made.address, name, kernel)
+                if (kernelOn)
+                    pane.connectKernel(made.address, kernel, name)
+                else
+                    pane.connectTo(made.address, name)
             }
-            if (!store.sameSignIn(old, made.address))
+            if (wasKernel || kernelOn || !store.sameSignIn(old, made.address))
                 store.forgetServerPassword(old, then)
             else
                 store.disconnectServer(old, then)
         } else {
-            places.editServer(editing.address, made.address, name)
+            places.editServer(editing.address, made.address, name, kernel)
         }
         close()
     }
@@ -207,6 +256,66 @@ FolioDialog {
         label: qsTr("name")
         glyph: "tag"
         onAccepted: dialog.submit()
+    }
+    // The kernel's SMB client: quicker, above all over a VPN, and a real
+    // folder every program sees; mounted for whoever is at the machine, as
+    // a USB drive is, without the system's password.
+    FolioCheckBox {
+        id: kernelBox
+        objectName: "useKernel"
+        visible: dialog.kind === "smb"
+        Layout.fillWidth: true
+        checked: dialog.useKernel
+        onToggled: dialog.useKernel = checked
+        text: qsTr("Mount with the kernel's SMB client (faster)")
+    }
+    Flow {
+        id: versionRow
+        visible: dialog.kernelShown
+        Layout.fillWidth: true
+        spacing: 6
+        Repeater {
+            model: dialog.versions
+            PlainButton {
+                required property var modelData
+                objectName: "version-" + modelData.id
+                text: modelData.label
+                primary: dialog.version === modelData.id
+                onClicked: dialog.version = modelData.id
+            }
+        }
+    }
+    FolioCheckBox {
+        id: sealBox
+        objectName: "seal"
+        visible: dialog.kernelShown
+        enabled: dialog.version !== "2.1"
+        Layout.fillWidth: true
+        text: qsTr("Encrypt the traffic")
+    }
+    // Multichannel: more than one connection to the server at once, over
+    // several network cards, or over one when the server offers it.
+    PlainField {
+        id: channelsField
+        objectName: "channels"
+        visible: dialog.kernelShown
+        enabled: dialog.version !== "2.1"
+        Layout.fillWidth: true
+        text: "1"
+        // 1 to 16, key by key: IntValidator would let 20 be typed, to be
+        // cut to 16 behind the user's back.
+        validator: RegularExpressionValidator { regularExpression: /[1-9]|1[0-6]/ }
+        inputMethodHints: Qt.ImhDigitsOnly
+        placeholderText: qsTr("Connections at once (multichannel), 1 to 16")
+        label: qsTr("connections at once")
+        onAccepted: dialog.submit()
+    }
+    FolioCheckBox {
+        id: hardBox
+        objectName: "hard"
+        visible: dialog.kernelShown
+        Layout.fillWidth: true
+        text: qsTr("Wait for the server when it goes away, rather than failing")
     }
     // Aligned explicitly, so that it's mirrored: a problem that starts with
     // a server's name would otherwise follow the name's script.

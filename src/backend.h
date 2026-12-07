@@ -2,12 +2,17 @@
 
 #include <QCache>
 #include <QObject>
+#include <memory>
+#include <functional>
+#include <atomic>
+#include <QFileInfo>
 #include <QProcess>
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
 
 #include "foldermodel.h"
+#include "kernelshares.h"
 #include "mounter.h"
 #include "places.h"
 #include "plugins.h"
@@ -23,6 +28,9 @@ class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(FolderModel *folder READ folder CONSTANT)
     Q_PROPERTY(Mounter *mounter READ mounter CONSTANT)
+    // Windows and Samba shares mounted with the kernel's SMB client; its
+    // sign-in requests go to the same prompt as the Mounter's.
+    Q_PROPERTY(KernelShares *kernelShares READ kernelShares CONSTANT)
     Q_PROPERTY(QString path READ path NOTIFY pathChanged)
     // What the place is called: changes with the path, and with a plugin's
     // labels (a poll, a language switch) while its view is shown.
@@ -79,6 +87,7 @@ public:
     // Each column of the columns view in its own folder's order.
     Q_INVOKABLE QString sortOf(const QString &path) const { return sortFor(path); }
     Mounter *mounter() { return &m_mounter; }
+    KernelShares *kernelShares() { return &m_kernelShares; }
     QString path() const { return m_folder.path(); }
     QString title() const;
     QVariantList crumbs() const;
@@ -143,6 +152,10 @@ public:
     // Connects to a server from Connect to Server, and keeps it in the
     // sidebar under `name` once it's mounted (its own name when empty).
     Q_INVOKABLE void connectTo(const QString &address, const QString &name = {});
+    // The same for a Windows or Samba share mounted with the kernel's SMB
+    // client, with its `options` (KernelShares): opened once it's mounted,
+    // and kept in the sidebar with them.
+    Q_INVOKABLE void connectKernel(const QString &address, const QVariantMap &options, const QString &name = {});
     // The address Connect to Server's fields make: `kind` is smb, nfs,
     // sftp, dav or ftp (an NFS address has no user); `server` a host (with a port, if any), or a whole address
     // pasted in, which wins over the rest. `scheme`, when it's one of the
@@ -204,7 +217,8 @@ signals:
     void historyChanged();
     void newWindowRequested(const QString &path);
     // A server connected to by its address mounted: the sidebar keeps it.
-    void serverConnected(const QString &address, const QString &name);
+    // `kernel`: the options of a share the kernel mounted, or empty.
+    void serverConnected(const QString &address, const QString &name, const QVariantMap &kernel);
     void chosen(const QString &path);
     void selectRequested(const QString &name);
     // The preview moved to `path`, in the folder shown or a folder opened in
@@ -216,6 +230,19 @@ signals:
     void activateRequested();
 
 private:
+    friend class PlacesDisksTests;
+    // A share the kernel mounted, opened without waiting on it here: a kept
+    // one is an automount, and with its server away, looking at it waits
+    // for the mount's timeout. Looked at on a thread of its own, the window
+    // still answering, and gone to once it answers, unless something else
+    // was opened meanwhile.
+    void openKernelFolder(const QString &folder, const QString &name);
+    void stopOpeningKernel();
+    std::shared_ptr<std::atomic<quint64>> m_kernelOpening = std::make_shared<std::atomic<quint64>>(0);
+    bool m_kernelOpeningPending = false;
+    // Whether the folder answers as one; replaced by tests, to stand for a
+    // slow server.
+    std::function<bool(const QString &)> m_kernelProbe = [](const QString &folder) { return QFileInfo(folder).isDir(); };
     enum class Arrival { First, Unselected, Picked, LeftBehind };
 
     static QString gvfsRoot();
@@ -263,6 +290,10 @@ private:
     Places *m_places = nullptr;
     FileOps *m_fileOps = nullptr;
     Mounter m_mounter;
+    KernelShares m_kernelShares;
+    // The share this pane asked the kernel to mount, its name and options.
+    QString m_kernelAddress, m_kernelName;
+    QVariantMap m_kernelOptions;
     // What's being connected to, as the window names it, and whether it's
     // a bare server, which lands in the matching home folder.
     QString m_mountName;
