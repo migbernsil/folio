@@ -101,14 +101,20 @@ FolioDialog {
             // Let go of first, while its row still says where it's mounted,
             // so every pane on it leaves; then changed, and connected to:
             // the same share as another user would otherwise open the old
-            // mount on its way out.
+            // mount on its way out. Moved to another server, the old one's
+            // password is forgotten, as Remove would; on the same one it
+            // still signs in.
             const old = editing.address
             const pane = backend
             const store = places
-            store.disconnectServer(old, () => {
+            const then = () => {
                 store.editServer(old, made.address, name)
                 pane.connectTo(made.address, name)
-            })
+            }
+            if (!store.sameSignIn(old, made.address))
+                store.forgetServerPassword(old, then)
+            else
+                store.disconnectServer(old, then)
         } else {
             places.editServer(editing.address, made.address, name)
         }

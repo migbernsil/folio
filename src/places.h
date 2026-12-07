@@ -77,8 +77,11 @@ public:
     // mounted), whether or not it would unmount.
     Q_INVOKABLE void disconnectServer(const QString &address, const QJSValue &then = QJSValue());
     // Disconnects it and forgets the passwords kept for it, so the next
-    // time asks again.
-    Q_INVOKABLE void forgetServerPassword(const QString &address);
+    // time asks again. `then` as for disconnectServer.
+    Q_INVOKABLE void forgetServerPassword(const QString &address, const QJSValue &then = QJSValue());
+    // Whether two addresses sign in with the same passwords: GVfs keeps
+    // them by host and kind of server, whatever the folder.
+    Q_INVOKABLE static bool sameSignIn(const QString &a, const QString &b);
     // Forgets its password, then takes it out of the sidebar.
     Q_INVOKABLE void removeServer(const QString &address);
     // A server's name in the sidebar, from its address alone: the last

@@ -590,6 +590,11 @@ void Places::editServer(const QString &address, const QString &newAddress, const
     emit changed();
 }
 
+bool Places::sameSignIn(const QString &a, const QString &b) {
+    const QUrl one(a), other(b);
+    return one.scheme() == other.scheme() && one.host().compare(other.host(), Qt::CaseInsensitive) == 0;
+}
+
 void Places::removeServer(const QString &address) {
     forgetServerPassword(address);
     bool readable = false;
@@ -617,8 +622,11 @@ void Places::disconnectServer(const QString &address, const QJSValue &then) {
     });
 }
 
-void Places::forgetServerPassword(const QString &address) {
-    letGo(address, true);
+void Places::forgetServerPassword(const QString &address, const QJSValue &then) {
+    letGo(address, true, [then]() mutable {
+        if (then.isCallable())
+            then.call();
+    });
 }
 
 void Places::letGo(const QString &address, bool forget, std::function<void()> then) {

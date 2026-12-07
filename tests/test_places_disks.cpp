@@ -3670,6 +3670,17 @@ private slots:
         places.editServer("davs://cloud.example.com/remote.php/dav/files/me/", "smb://nas/fotos", "Both");
         QCOMPARE(names(), (QStringList{"Server", "Both"}));
 
+        // Passwords are kept by host and kind of server, whatever the folder.
+        QVERIFY(Places::sameSignIn("smb://nas/fotos", "smb://NAS/backups/"));
+        QVERIFY(Places::sameSignIn("sftp://me@server:2222/srv", "sftp://you@server/home"));
+        QVERIFY(!Places::sameSignIn("sftp://me@server/srv", "sftp://me@other/srv"));
+        QVERIFY(!Places::sameSignIn("sftp://server/srv", "smb://server/srv"));
+        // As Connect to Server's Edit… asks it, through the object.
+        bool alike = false;
+        QVERIFY(QMetaObject::invokeMethod(&places, "sameSignIn", Q_RETURN_ARG(bool, alike),
+                                          Q_ARG(QString, "smb://nas/a"), Q_ARG(QString, "smb://nas/b")));
+        QVERIFY(alike);
+
         // Removed, and the next Folio still has the rest, pins untouched.
         places.removeServer("sftp://me@server:2222/srv");
         QCOMPARE(names(), (QStringList{"Both"}));
@@ -3998,6 +4009,14 @@ private slots:
                         win.edits = win.edits.concat(["disconnect " + address])
                         win.letGo = then
                     }
+                    function forgetServerPassword(address, then) {
+                        win.edits = win.edits.concat(["forget " + address])
+                        win.letGo = then
+                    }
+                    function sameSignIn(a, b) {
+                        return new URL(a.replace(/^\w+:/, "http:")).hostname
+                            === new URL(b.replace(/^\w+:/, "http:")).hostname
+                    }
                 }
                 // What disconnectServer calls once the old mount is gone.
                 property var letGo: null
@@ -4197,6 +4216,20 @@ private slots:
         QTRY_COMPARE(kept.count(), 3);
         QCOMPARE(kept.last().at(0).toString(), QString("sftp://you@server:2222/srv"));
         Mounter::known().remove("sftp://you@server:2222/srv");
+
+        // Moved to another server: the old one's password is forgotten,
+        // not left in the keyring, as Remove would.
+        root->setProperty("edits", QStringList());
+        Mounter::known()["sftp://me@backup:2222/srv"] = home.path();
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, server)));
+        field("server")->setProperty("text", QString("backup:2222"));
+        QVERIFY(QMetaObject::invokeMethod(field("connect"), "clicked"));
+        QCOMPARE(root->property("edits").toStringList(), QStringList{"forget sftp://me@server:2222/srv"});
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "finishLetGo"));
+        QCOMPARE(root->property("edits").toStringList().last(),
+                 QString("sftp://me@server:2222/srv > sftp://me@backup:2222/srv > Server"));
+        QTRY_COMPARE(kept.count(), 4);
+        Mounter::known().remove("sftp://me@backup:2222/srv");
         Mounter::known().remove("smb://me@nas/My%20Photos");
     }
 
