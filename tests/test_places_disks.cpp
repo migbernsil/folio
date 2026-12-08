@@ -810,6 +810,10 @@ private slots:
         QVERIFY(homeLabel);
         QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
         QCOMPARE(sidebar->property("cursor").toInt(), 0);
+        // A key pressed on it, as anything keyed has been: Up, at the top,
+        // stays there.
+        QTest::keyClick(quickWindow, Qt::Key_Up);
+        QCOMPARE(sidebar->property("cursor").toInt(), 0);
         QVERIFY(system->property("keyed").toBool());
         QTest::keyClick(quickWindow, Qt::Key_Down);
         QCOMPARE(sidebar->property("cursor").toInt(), sidebar->property("homeLabelAt").toInt());
