@@ -97,6 +97,7 @@ FileListView {
         tree: backend.folder.expandable
         current: selected
         cursor: ListView.isCurrentItem && !selected
+        keyTip: ListView.isCurrentItem && list.activeFocus && selecting.keyed
         onToggled: { list.forceActiveFocus(); backend.folder.setExpanded(index, !expanded) }
         onClicked: (modifiers) => { selecting.click(index, modifiers); list.forceActiveFocus() }
         onActivated: backend.open(path)

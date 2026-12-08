@@ -588,6 +588,7 @@ FocusScope {
                     chevron: true
                     current: selected
                     cursor: ListView.isCurrentItem && !selected
+                    keyTip: ListView.isCurrentItem && here.activeFocus && selecting.keyed
                     onClicked: (modifiers) => {
                         if (view.resumeDoubleClick(modifiers, tapScenePosition))
                             return

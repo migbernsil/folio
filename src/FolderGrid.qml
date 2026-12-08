@@ -83,6 +83,7 @@ GridView {
         zoom: grid.tileZoom
         current: selected
         cursor: GridView.isCurrentItem && !selected
+        keyTip: GridView.isCurrentItem && grid.activeFocus && selecting.keyed
         onClicked: (modifiers) => { selecting.click(index, modifiers); grid.forceActiveFocus() }
         onActivated: backend.open(path)
     }
