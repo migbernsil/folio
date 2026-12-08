@@ -257,7 +257,9 @@ QtObject {
     // Puts the cursor on `row` (or, for -1, the first item). `keep` leaves a
     // selection of several alone, for a folder that was only re-read.
     function select(row, keep) {
-        keyed = false
+        // A folder only re-read leaves the cursor as the keyboard had it.
+        if (!keep)
+            keyed = false
         const index = row >= 0 ? row : (view.count > 0 ? 0 : -1)
         moveTo(index)
         if (!(keep && backend.folder.selectedCount > 0)) {

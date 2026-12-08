@@ -313,6 +313,14 @@ Rectangle {
         font.capitalization: Font.AllUppercase
     }
 
+    // Whether a row (PlaceRow) is in sight in the scrolled list: read in a binding,
+    // read again as the list scrolls.
+    function inSight(item) {
+        flick.contentY
+        const y = item.mapToItem(flick, 0, 0).y
+        return y + item.height > 0 && y < flick.height
+    }
+
     component PlaceRow: AbstractButton {
         id: row
         property string glyph
@@ -383,6 +391,9 @@ Rectangle {
             ops: sidebar.targetFileOps
             onOpened: row.clicked()
         }
+        // Where the mouse is over the row: moving it brings back a name
+        // tip the keyboard's had put away (NameTip).
+        HoverHandler { id: rowPointer }
         contentItem: RowLayout {
             spacing: 14
             // Kept in its place, but empty, while the row shows a button
@@ -428,7 +439,10 @@ Rectangle {
                             truncated: rowTip.cutShort
                             text: row.detail.length > 0 ? row.text + "\n" + row.detail : row.text
                             hovered: row.hovered
-                            keyed: row.keyed
+                            pointer: rowPointer.point.position
+                            // Not while scrolled out of sight: the tip isn't
+                            // clipped with it.
+                            keyed: row.keyed && sidebar.inSight(row)
                         }
                     }
                 }

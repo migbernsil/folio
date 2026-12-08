@@ -3508,8 +3508,137 @@ private slots:
         QCOMPARE(f.sidebar->property("cursor").toInt(), rowAt);
         QTRY_VERIFY(row->property("keyed").toBool());
         QTRY_VERIFY(shown(rowTip));
+        // The mouse resting on the row while the view's arrows show another:
+        // the mouse moving within the row brings the row's back.
+        const QPointF rowCentre(rowName->width() / 2, rowName->height() / 2);
+        QTest::mouseMove(window, rowName->mapToScene(rowCentre).toPoint());
+        QVERIFY(QMetaObject::invokeMethod(f.pane, "focusView"));
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_COMPARE(cursor(), files + "/b.txt");
+        QTest::keyClick(window, Qt::Key_Home);
+        QTRY_COMPARE(cursor(), files + "/" + longName);
+        QTRY_VERIFY(shown(longTip));
+        QVERIFY(!shown(rowTip));
+        QTest::mouseMove(window, rowName->mapToScene(rowCentre + QPointF(3, 0)).toPoint());
+        QTRY_VERIFY(shown(rowTip));
+        QVERIFY(!shown(longTip));
         // Left with the mouse moved last, as a test after it expects.
         QTest::mouseMove(window, QPoint(window->width() - 2, window->height() - 2));
+        QTest::mouseMove(window, QPoint(window->width() - 4, window->height() - 4));
+        closeAndFlush(window);
+    }
+
+    void aKeyedNameTipFollowsTheTreeArrowsAndHidesScrolledAway_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("list") << QStringLiteral("list");
+        QTest::newRow("grid") << QStringLiteral("grid");
+        QTest::newRow("columns") << QStringLiteral("columns");
+    }
+
+    void aKeyedNameTipFollowsTheTreeArrowsAndHidesScrolledAway()
+    {
+        QFETCH(QString, mode);
+        QTemporaryDir dir;
+        const QString longName = QStringLiteral("a-report-with-a-name-far-too-long-for-any-row-or-tile-to-hold-"
+                                                "in-full-even-in-a-wide-window-2026-final-revised.txt");
+        QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("files/zzz")));
+        const QString files = dir.filePath(QStringLiteral("files"));
+        write(files + "/" + longName, "x");
+        write(files + "/zzz/" + longName, "x");
+        // Enough after it for the view to scroll it out of sight.
+        for (int i = 0; i < 80; ++i)
+            write(files + QStringLiteral("/z-%1.txt").arg(i, 2, 10, QLatin1Char('0')), "x");
+        FolioWindowFixture f(dir.path(), files, mode, QSize(900, 500), 82);
+        QVERIFY(f.ready);
+        QQuickWindow *window = f.window;
+        QVERIFY(QMetaObject::invokeMethod(f.pane, "focusView"));
+        // The tip of the item the view's cursor is on: the grid keeps
+        // tiles it has scrolled away aside, each with its own.
+        const std::function<void(QQuickItem *, QList<QObject *> &)> allTips =
+            [&allTips](QQuickItem *in, QList<QObject *> &out) {
+            out += in->findChildren<QObject *>(QStringLiteral("nameTip"), Qt::FindDirectChildrenOnly);
+            for (QQuickItem *child : in->childItems())
+                allTips(child, out);
+        };
+        const auto tipFor = [&](QQuickItem *in, const QString &name) -> QObject * {
+            QList<QObject *> tips;
+            allTips(in, tips);
+            for (QObject *tip : tips) {
+                if (tip->property("text").toString() != name)
+                    continue;
+                QQuickItem *item = qobject_cast<QQuickItem *>(tip->property("target").value<QObject *>());
+                while (item && !item->property("keyTip").isValid())
+                    item = item->parentItem();
+                QQuickItem *view = item;
+                while (view && !view->inherits("QQuickItemView"))
+                    view = view->parentItem();
+                if (view && view->property("currentItem").value<QQuickItem *>() == item)
+                    return tip;
+            }
+            return nullptr;
+        };
+        const auto shown = [](QObject *tip) { return tip && tip->property("visible").toBool(); };
+        const auto cursor = [&] { return f.pane->property("current").toMap().value("path").toString(); };
+
+        // The keyboard's tip on the file, then the view scrolled by the
+        // wheel's way, leaving the cursor where it is: put away while out of
+        // sight, back once it's in sight again.
+        QTest::keyClick(window, Qt::Key_End);
+        QTest::keyClick(window, Qt::Key_Home);
+        QTRY_COMPARE(cursor(), files + "/" + longName);
+        QObject *tip = nullptr;
+        QTRY_VERIFY((tip = tipFor(f.pane, longName)));
+        QTRY_VERIFY(shown(tip));
+        QQuickItem *view = qobject_cast<QQuickItem *>(tip->property("target").value<QObject *>());
+        while (view && !view->inherits("QQuickFlickable"))
+            view = view->parentItem();
+        QVERIFY(view);
+        const qreal bottom = view->property("contentHeight").toReal() - view->height()
+                             + view->property("originY").toReal();
+        QVERIFY(bottom > 200);
+        view->setProperty("contentY", bottom);
+        QTRY_VERIFY(!shown(tip));
+        QTest::qWait(1300);
+        QVERIFY(!shown(tip));
+        view->setProperty("contentY", view->property("originY").toReal());
+        QTRY_VERIFY(shown(tip));
+        // A file come into the folder, which is read again: still the
+        // keyboard's, so shown again.
+        write(files + "/new.txt", "x");
+        QTRY_COMPARE(f.backend->folder()->count(), 83);
+        QTRY_VERIFY((tip = tipFor(f.pane, longName)) && shown(tip));
+
+        if (mode != QStringLiteral("list")) {
+            QTest::mouseMove(window, QPoint(window->width() - 2, window->height() - 2));
+            QTest::mouseMove(window, QPoint(window->width() - 4, window->height() - 4));
+            closeAndFlush(window);
+            return;
+        }
+        // In the list's tree, after a click on the folder: → opens it and
+        // steps to its first item, ← back out of it; both the keyboard's.
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_COMPARE(cursor(), files + "/zzz");
+        QQuickItem *folderRow = nullptr;
+        const std::function<void(QQuickItem *)> findRow = [&](QQuickItem *in) {
+            if (in->property("path").toString() == files + "/zzz" && in->property("keyTip").isValid())
+                folderRow = in;
+            for (QQuickItem *child : in->childItems())
+                findRow(child);
+        };
+        findRow(f.pane);
+        QVERIFY(folderRow);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          folderRow->mapToScene(QPointF(folderRow->width() / 2, folderRow->height() / 2)).toPoint());
+        QTest::mouseMove(window, QPoint(window->width() - 2, window->height() - 2));
+        QTRY_VERIFY(!shown(tip));
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(f.backend->folder()->count(), 84);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(cursor(), files + "/zzz/" + longName);
+        QObject *childTip = nullptr;
+        QTRY_VERIFY((childTip = tipFor(f.pane, longName)));
+        QTRY_VERIFY(shown(childTip));
         QTest::mouseMove(window, QPoint(window->width() - 4, window->height() - 4));
         closeAndFlush(window);
     }
