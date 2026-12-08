@@ -337,6 +337,7 @@ private slots:
         QVERIFY(pkexec.open(QIODevice::WriteOnly));
         pkexec.write(QStringLiteral("#!/bin/sh\n"
                                     "{ echo \"$2\"; cat; } > '%1'\n"
+                                    "echo \"$*\" > '%1.args'\n"
                                     "if [ -s '%2' ]; then echo 'mount error(13): Permission denied' >&2; exit 32; fi\n")
                          .arg(said, answer)
                          .toUtf8());
@@ -355,14 +356,31 @@ private slots:
         KernelShares shares;
         shares.m_pkexec = pkexec.fileName();
         shares.m_clientFolders = {bin.path()};
+        // The keyring, found in as libsecret finds: what's asked for left
+        // open matches anything.
         QHash<QString, QString> keyring;
         QStringList looked;
         const auto key = [](const Keyring::Account &a) {
             return a.protocol + "://" + a.domain + ";" + a.user + "@" + a.server;
         };
-        shares.m_lookup = [&](const Keyring::Account &a, QObject *, std::function<void(const QString &)> then) {
+        shares.m_lookup = [&](const Keyring::Account &a, QObject *,
+                              std::function<void(const Keyring::Account &, const QString &)> then) {
             looked << key(a);
-            then(keyring.value(key(a)));
+            for (auto kept = keyring.cbegin(); kept != keyring.cend(); ++kept) {
+                const QString account = kept.key().section("://", 1);
+                const QString user = account.section(';', 1).section('@', 0, 0);
+                const QString domain = account.section(';', 0, 0);
+                if (kept.key().startsWith(a.protocol + "://") && account.endsWith("@" + a.server)
+                    && (a.user.isEmpty() || a.user == user) && (a.domain.isEmpty() || a.domain == domain)) {
+                    then({a.server, a.protocol, user, domain}, kept.value());
+                    return;
+                }
+            }
+            then({}, {});
+        };
+        const auto heardArgs = [&] {
+            QFile file(said + ".args");
+            return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
         };
         shares.m_keepForSession = [&](const Keyring::Account &a, const QString &password) {
             keyring.insert(key(a), password);
@@ -398,13 +416,23 @@ private slots:
         QTRY_COMPARE(mounted.count(), 3);
         QCOMPARE(keyring.value("smb://;me@nas.test"), QString("changed"));
 
+        // An address that names no user (typed in the sign-in prompt, say):
+        // the account it was kept for is found, and signed in as.
+        QFile::remove(said);
+        shares.open("smb://nas.test/data", {});
+        QCOMPARE(looked.last(), QString("smb://;@nas.test"));
+        QVERIFY(!shares.asking());
+        QTRY_COMPARE(mounted.count(), 4);
+        QCOMPARE(heard(), QString("mount\nchanged\n"));
+        QVERIFY(heardArgs().contains("--user me"));
+
         // Remembered: kept by the system, not the session's keyring.
         keyring.clear();
         shares.open("smb://CORP;you@nas.test/data", {});
         QCOMPARE(looked.last(), QString("smb://CORP;you@nas.test"));
         QVERIFY(shares.asking());
         shares.providePassword("you", "secret", "CORP", true);
-        QTRY_COMPARE(mounted.count(), 4);
+        QTRY_COMPARE(mounted.count(), 5);
         QCOMPARE(heard(), QString("keep\nsecret\n"));
         QVERIFY(keyring.isEmpty());
 
@@ -412,7 +440,7 @@ private slots:
         shares.open("smb://nas.test/public", {});
         QVERIFY(shares.asking());
         shares.connectAsGuest();
-        QTRY_COMPARE(mounted.count(), 5);
+        QTRY_COMPARE(mounted.count(), 6);
         QVERIFY(keyring.isEmpty());
     }
 

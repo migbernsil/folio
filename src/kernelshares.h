@@ -121,8 +121,9 @@ private:
     QPointer<QProcess> m_process;
     int m_mountinfo = -1;
     // The keyring, pkexec and where mount.cifs is looked for: others in tests.
-    std::function<void(const Keyring::Account &, QObject *, std::function<void(const QString &)>)> m_lookup =
-        Keyring::lookup;
+    std::function<void(const Keyring::Account &, QObject *,
+                       std::function<void(const Keyring::Account &, const QString &)>)>
+        m_lookup = Keyring::lookup;
     std::function<void(const Keyring::Account &, const QString &)> m_keepForSession = Keyring::keepForSession;
     QString m_pkexec = QStringLiteral("pkexec");
     QStringList m_clientFolders = {"/usr/bin", "/usr/sbin", "/sbin"};

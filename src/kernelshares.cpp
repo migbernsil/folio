@@ -64,6 +64,13 @@ Parsed parse(const QString &address, const QVariantMap &options = {}) {
     return parsed;
 }
 
+// `address` signed in to as `user` (none: a guest) in `domain`.
+QString signedIn(const QString &address, const QString &user, const QString &domain) {
+    QUrl url(address);
+    url.setUserName(user.isEmpty() ? QString() : domain.isEmpty() ? user : domain + ";" + user, QUrl::DecodedMode);
+    return url.toString(QUrl::FullyEncoded);
+}
+
 // The account a share is signed in to, as GVfs keeps its password.
 Keyring::Account accountOf(const QString &address) {
     const cifs::Share share = parse(address).share;
@@ -231,13 +238,18 @@ void KernelShares::open(const QString &address, const QVariantMap &options) {
     // A password kept for the session, its own or GVfs's for the same
     // account, is used without asking, as GVfs does; it's asked for when
     // there's none, or the server turns it down.
-    m_lookup(accountOf(address), this, [this, address](const QString &password) {
+    // An address that names no user finds the one it was kept for, as
+    // GVfs does, and signs in as it.
+    m_lookup(accountOf(address), this, [this, address](const Keyring::Account &kept, const QString &password) {
         if (m_address != address || m_asking)
             return;
-        if (password.isEmpty())
+        if (password.isEmpty() || kept.user.isEmpty()) {
             setAsking(true);
-        else
-            run("mount", address, m_options, password, true);
+            return;
+        }
+        m_user = kept.user;
+        m_domain = kept.domain;
+        run("mount", signedIn(address, m_user, m_domain), m_options, password, true);
     });
 }
 
@@ -249,11 +261,7 @@ void KernelShares::providePassword(const QString &user, const QString &password,
     m_domain = domain.trimmed();
     setAsking(false);
     // The account as typed, over the address's.
-    QUrl url(m_address);
-    url.setUserName(m_domain.isEmpty() ? m_user : m_domain + ";" + m_user, QUrl::DecodedMode);
-    if (m_user.isEmpty())
-        url.setUserName({});
-    run(remember ? "keep" : "mount", url.toString(QUrl::FullyEncoded), m_options, password, true);
+    run(remember ? "keep" : "mount", signedIn(m_address, m_user, m_domain), m_options, password, true);
 }
 
 void KernelShares::connectAsGuest() {

@@ -18,9 +18,13 @@ struct Account {
     QString server, protocol, user, domain;
 };
 
-// The password kept for `account` (any one, when there are several), or
-// empty: `then` is called once the keyring answers, unless `context` is gone.
-void lookup(const Account &account, QObject *context, std::function<void(const QString &)> then);
+// A password kept for `account`, and the account it was kept for: the user
+// and domain too when `account` leaves them out, as GVfs finds one for an
+// address that names no user. Empty when there's none (the first, when there
+// are several); `then` is called once the keyring answers, unless `context`
+// is gone.
+void lookup(const Account &account, QObject *context,
+            std::function<void(const Account &, const QString &)> then);
 // Keeps `password` for `account` until the session ends, in place of one
 // kept for it already.
 void keepForSession(const Account &account, const QString &password);
