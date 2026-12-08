@@ -203,6 +203,10 @@ std::string options(const Caller &caller, const Share &share, const std::string 
     if (share.channels > 1)
         text += ",multichannel,max_channels=" + std::to_string(share.channels);
     text += share.soft ? ",soft" : ",hard";
+    // A server that stops answering is given up on after twice this, so 20
+    // seconds rather than the kernel's 2 minutes: until then, whatever reads
+    // the share waits.
+    text += ",echo_interval=10";
     return text;
 }
 

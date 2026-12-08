@@ -124,7 +124,7 @@ private slots:
         const QString plain = text(cifs::options(me, s, "/run/c"));
         QVERIFY(plain.startsWith("credentials=/run/c,"));
         for (const char *option : {"uid=1000", "forceuid", "gid=1000", "forcegid", "nosuid", "nodev", "vers=3.1.1", "soft",
-                                   "file_mode=0600", "dir_mode=0700"})
+                                   "echo_interval=10", "file_mode=0600", "dir_mode=0700"})
             QVERIFY2(plain.split(',').contains(option), option);
         QVERIFY(!plain.contains("seal") && !plain.contains("multichannel") && !plain.contains("guest"));
         s.seal = true;
