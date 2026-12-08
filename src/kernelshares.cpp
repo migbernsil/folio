@@ -1,6 +1,7 @@
 #include "kernelshares.h"
 
 #include "cifs/rules.h"
+#include "keyring.h"
 #include "mounttable.h"
 
 #include <QFile>
@@ -61,6 +62,13 @@ Parsed parse(const QString &address, const QVariantMap &options = {}) {
     parsed.folder = folder.join('/');
     parsed.valid = !cifs::problem(parsed.share);
     return parsed;
+}
+
+// The account a share is signed in to, as GVfs keeps its password.
+Keyring::Account accountOf(const QString &address) {
+    const cifs::Share share = parse(address).share;
+    return {QString::fromStdString(share.host), QStringLiteral("smb"), QString::fromStdString(share.user),
+            QString::fromStdString(share.domain)};
 }
 
 QStringList argumentsFor(const cifs::Share &share) {
@@ -208,7 +216,7 @@ void KernelShares::open(const QString &address, const QVariantMap &options) {
         emit mounted(address, folderFor(address));
         return;
     }
-    if (!clientInstalled()) {
+    if (!clientInstalled(m_clientFolders)) {
         emit failed(tr("Mounting with the kernel's SMB client needs cifs-utils, which isn't installed."));
         return;
     }
@@ -220,7 +228,17 @@ void KernelShares::open(const QString &address, const QVariantMap &options) {
     m_domain = QString::fromStdString(parsed.share.domain);
     m_prompt = tr("Sign in to %1 on %2.").arg(QString::fromStdString(parsed.share.share),
                                                QString::fromStdString(parsed.share.host));
-    setAsking(true);
+    // A password kept for the session, its own or GVfs's for the same
+    // account, is used without asking, as GVfs does; it's asked for when
+    // there's none, or the server turns it down.
+    m_lookup(accountOf(address), this, [this, address](const QString &password) {
+        if (m_address != address || m_asking)
+            return;
+        if (password.isEmpty())
+            setAsking(true);
+        else
+            run("mount", address, m_options, password, true);
+    });
 }
 
 void KernelShares::providePassword(const QString &user, const QString &password, const QString &domain,
@@ -289,7 +307,7 @@ void KernelShares::run(const QString &command, const QString &address, const QVa
         return;
     }
     // Said before anything is asked, rather than as mount's own failure.
-    if ((command == "mount" || command == "keep") && !clientInstalled()) {
+    if ((command == "mount" || command == "keep") && !clientInstalled(m_clientFolders)) {
         emit failed(tr("Mounting with the kernel's SMB client needs cifs-utils, which isn't installed."));
         finish();
         return;
@@ -310,11 +328,15 @@ void KernelShares::run(const QString &command, const QString &address, const QVa
         finish();
     });
     QObject::connect(process, &QProcess::finished, this,
-                     [this, process, command, address, asked](int code, QProcess::ExitStatus status) {
+                     [this, process, command, address, asked, password](int code, QProcess::ExitStatus status) {
         process->deleteLater();
         const QString said = QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
         if (status == QProcess::NormalExit && code == 0) {
             const QString opened = m_address;
+            // Not remembered, it's kept for the session, as GVfs keeps one,
+            // so connecting again doesn't ask; Forget Password lets it go.
+            if (command == "mount" && !password.isEmpty())
+                m_keepForSession(accountOf(address), password);
             finish();
             emit changed();
             if (command == "mount" || command == "keep")
@@ -339,7 +361,7 @@ void KernelShares::run(const QString &command, const QString &address, const QVa
                         : tr("Couldn't mount %1: %2").arg(address, last));
         finish();
     });
-    process->start(QStringLiteral("pkexec"), QStringList{QStringLiteral(FOLIO_CIFS), command} + args);
+    process->start(m_pkexec, QStringList{QStringLiteral(FOLIO_CIFS), command} + args);
     if (command == "mount" || command == "keep")
         process->write((password + "\n").toUtf8());
     process->closeWriteChannel();

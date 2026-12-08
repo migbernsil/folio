@@ -6,6 +6,9 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
+#include <functional>
+
+#include "keyring.h"
 
 class QProcess;
 class QSocketNotifier;
@@ -78,8 +81,9 @@ public:
     // tests.
     static bool clientInstalled(const QStringList &folders = {"/usr/bin", "/usr/sbin", "/sbin"});
 
-    // Opens the share: at once when it's mounted or kept, otherwise after
-    // asking for its password. `mounted` or `failed` says how it went.
+    // Opens the share: at once when it's mounted or kept, otherwise with the
+    // password kept for the session, or after asking for it. `mounted` or
+    // `failed` says how it went.
     void open(const QString &address, const QVariantMap &options);
     // Unmounts it (a kept one stays kept, mounted again on next use), or
     // forgets it: no longer kept, its password gone, and unmounted.
@@ -103,6 +107,7 @@ signals:
 
 private:
     friend class ThemeChooserTests;
+    friend class CifsTests;
     void setAsking(bool asking);
     void run(const QString &command, const QString &address, const QVariantMap &options, const QString &password,
              bool asked);
@@ -115,5 +120,11 @@ private:
     QString m_prompt, m_user, m_domain;
     QPointer<QProcess> m_process;
     int m_mountinfo = -1;
+    // The keyring, pkexec and where mount.cifs is looked for: others in tests.
+    std::function<void(const Keyring::Account &, QObject *, std::function<void(const QString &)>)> m_lookup =
+        Keyring::lookup;
+    std::function<void(const Keyring::Account &, const QString &)> m_keepForSession = Keyring::keepForSession;
+    QString m_pkexec = QStringLiteral("pkexec");
+    QStringList m_clientFolders = {"/usr/bin", "/usr/sbin", "/sbin"};
     QSocketNotifier *m_watch = nullptr;
 };

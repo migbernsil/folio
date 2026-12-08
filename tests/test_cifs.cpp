@@ -5,12 +5,14 @@
 #include "../src/cifs/process.h"
 #include "../src/cifs/rules.h"
 #include "../src/kernelshares.h"
+#include "../src/keyring.h"
 #include "../src/mounttable.h"
 
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QSignalSpy>
 #include <QtTest>
 #include <csignal>
 #include <cerrno>
@@ -319,6 +321,99 @@ private slots:
         tool.close();
         QVERIFY(tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         QVERIFY(KernelShares::clientInstalled({bin.path()}));
+    }
+
+    void aSharesPasswordIsKeptForTheSessionAsGVfsKeepsIt()
+    {
+        // pkexec stood in for by a script that says what it was asked and
+        // was given, and answers as `answer` says.
+        QTemporaryDir bin;
+        const QString said = bin.filePath("said"), answer = bin.filePath("answer");
+        QFile tool(bin.filePath("mount.cifs"));
+        QVERIFY(tool.open(QIODevice::WriteOnly));
+        tool.close();
+        QVERIFY(tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QFile pkexec(bin.filePath("pkexec"));
+        QVERIFY(pkexec.open(QIODevice::WriteOnly));
+        pkexec.write(QStringLiteral("#!/bin/sh\n"
+                                    "{ echo \"$2\"; cat; } > '%1'\n"
+                                    "if [ -s '%2' ]; then echo 'mount error(13): Permission denied' >&2; exit 32; fi\n")
+                         .arg(said, answer)
+                         .toUtf8());
+        pkexec.close();
+        QVERIFY(pkexec.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const auto refuse = [&](bool no) {
+            QFile file(answer);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(no ? "no" : "");
+        };
+        const auto heard = [&] {
+            QFile file(said);
+            return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+        };
+
+        KernelShares shares;
+        shares.m_pkexec = pkexec.fileName();
+        shares.m_clientFolders = {bin.path()};
+        QHash<QString, QString> keyring;
+        QStringList looked;
+        const auto key = [](const Keyring::Account &a) {
+            return a.protocol + "://" + a.domain + ";" + a.user + "@" + a.server;
+        };
+        shares.m_lookup = [&](const Keyring::Account &a, QObject *, std::function<void(const QString &)> then) {
+            looked << key(a);
+            then(keyring.value(key(a)));
+        };
+        shares.m_keepForSession = [&](const Keyring::Account &a, const QString &password) {
+            keyring.insert(key(a), password);
+        };
+        QSignalSpy mounted(&shares, &KernelShares::mounted);
+
+        // None kept: asked for, and mounted with what's typed, kept for
+        // the session as GVfs's account would be.
+        refuse(false);
+        shares.open("smb://me@nas.test/data", {});
+        QCOMPARE(looked, QStringList{"smb://;me@nas.test"});
+        QVERIFY(shares.asking());
+        shares.providePassword("me", "typed");
+        QTRY_COMPARE(mounted.count(), 1);
+        QCOMPARE(heard(), QString("mount\ntyped\n"));
+        QCOMPARE(keyring.value("smb://;me@nas.test"), QString("typed"));
+
+        // Kept: mounted with it, without asking.
+        QFile::remove(said);
+        shares.open("smb://me@nas.test/data", {});
+        QVERIFY(!shares.asking());
+        QTRY_COMPARE(mounted.count(), 2);
+        QCOMPARE(heard(), QString("mount\ntyped\n"));
+
+        // Turned down (changed on the server since): asked for again, as
+        // after a wrong one, and the new one kept in its place.
+        refuse(true);
+        shares.open("smb://me@nas.test/data", {});
+        QTRY_VERIFY(shares.asking());
+        QVERIFY(shares.retrying());
+        refuse(false);
+        shares.providePassword("me", "changed");
+        QTRY_COMPARE(mounted.count(), 3);
+        QCOMPARE(keyring.value("smb://;me@nas.test"), QString("changed"));
+
+        // Remembered: kept by the system, not the session's keyring.
+        keyring.clear();
+        shares.open("smb://CORP;you@nas.test/data", {});
+        QCOMPARE(looked.last(), QString("smb://CORP;you@nas.test"));
+        QVERIFY(shares.asking());
+        shares.providePassword("you", "secret", "CORP", true);
+        QTRY_COMPARE(mounted.count(), 4);
+        QCOMPARE(heard(), QString("keep\nsecret\n"));
+        QVERIFY(keyring.isEmpty());
+
+        // A guest has nothing to keep.
+        shares.open("smb://nas.test/public", {});
+        QVERIFY(shares.asking());
+        shares.connectAsGuest();
+        QTRY_COMPARE(mounted.count(), 5);
+        QVERIFY(keyring.isEmpty());
     }
 
     void folioReadsTheMountTable()

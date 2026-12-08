@@ -1,4 +1,5 @@
 #include "remotemounts.h"
+#include "keyring.h"
 
 #include <QDir>
 #include <QPointer>
@@ -9,7 +10,6 @@
 // keyword.
 #undef signals
 #include <gio/gio.h>
-#include <QLibrary>
 #define signals Q_SIGNALS
 
 namespace {
@@ -93,7 +93,6 @@ struct RemoteMountsCallbacks {
             g_error_free(error);
     }
 
-    static void cleared(GObject *, GAsyncResult *result, gpointer data);
 };
 
 RemoteMounts::RemoteMounts(QObject *parent) : QObject(parent), m_monitor(g_volume_monitor_get()) {
@@ -173,66 +172,14 @@ void RemoteMounts::disconnect(const QString &address, bool forget, std::function
     g_object_unref(file);
 }
 
-namespace {
-// libsecret, which GVfs keeps its passwords with, loaded when a password is
-// first forgotten rather than linked in: wherever GVfs is, it is too (GVfs
-// depends on it), and Folio needs nothing more to build or run without it.
-struct Secrets {
-    using Clear = void (*)(const void *schema, GHashTable *attributes, GCancellable *, GAsyncReadyCallback, gpointer);
-    using Finish = gboolean (*)(GAsyncResult *, GError **);
-    const void *const *networkSchema = nullptr;
-    Clear clear = nullptr;
-    Finish finish = nullptr;
-
-    static const Secrets &get() {
-        static const Secrets secrets = [] {
-            Secrets found;
-            QLibrary library(QStringLiteral("secret-1"), 0);
-            if (!library.load())
-                return found;
-            found.networkSchema = reinterpret_cast<const void *const *>(library.resolve("SECRET_SCHEMA_COMPAT_NETWORK"));
-            found.clear = reinterpret_cast<Clear>(library.resolve("secret_password_clearv"));
-            found.finish = reinterpret_cast<Finish>(library.resolve("secret_password_clear_finish"));
-            if (!found.networkSchema || !*found.networkSchema || !found.clear || !found.finish)
-                found = {};
-            // Kept loaded for the rest of the run, as its calls finish later.
-            return found;
-        }();
-        return secrets;
-    }
-};
-} // namespace
-
-struct Forgetting {
-    QPointer<RemoteMounts> owner;
-    GHashTable *attributes;
-};
-
-void RemoteMountsCallbacks::cleared(GObject *, GAsyncResult *result, gpointer data) {
-    std::unique_ptr<Forgetting> forgetting(static_cast<Forgetting *>(data));
-    g_hash_table_unref(forgetting->attributes);
-    GError *error = nullptr;
-    // Nothing kept is no error; a keyring that wouldn't (locked, or none
-    // running) is said, so a password isn't left behind unnoticed.
-    Secrets::get().finish(result, &error);
-    if (error) {
-        if (forgetting->owner)
-            emit forgetting->owner->forgetFailed(QString::fromUtf8(error->message));
-        g_error_free(error);
-    }
-}
-
 void RemoteMounts::forgetPassword(const QString &address) {
+    // GVfs keeps them by server and protocol (and user, domain and port,
+    // which are left open here so every one kept for the server goes).
     const QUrl url(address);
-    const Secrets &secrets = Secrets::get();
-    if (url.host().isEmpty() || !secrets.clear)
+    if (url.host().isEmpty())
         return;
-    // GVfs keeps them under the keyring's network-password schema, by
-    // server and protocol (and user, domain and port, which are left open
-    // here so every one kept for the server goes).
-    GHashTable *attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    g_hash_table_insert(attributes, g_strdup("server"), g_strdup(url.host().toUtf8().constData()));
-    g_hash_table_insert(attributes, g_strdup("protocol"), g_strdup(url.scheme().toUtf8().constData()));
-    secrets.clear(*secrets.networkSchema, attributes, nullptr, RemoteMountsCallbacks::cleared,
-                  new Forgetting{QPointer<RemoteMounts>(this), attributes});
+    Keyring::forget(url.host(), url.scheme(), this, [this](const QString &why) {
+        if (!why.isEmpty())
+            emit forgetFailed(why);
+    });
 }

@@ -681,9 +681,12 @@ void Places::letGo(const QString &address, bool forget, std::function<void(bool)
             leave(server.value("mount").toString());
         kernel = server.value("kernel").toMap();
     }
-    // A share the kernel mounted is let go of through folio-cifs, once
-    // what it's doing for another share is done; `then` once this is,
-    // with whether it was.
+    // A share the kernel mounted keeps its password, when not remembered,
+    // where GVfs does: forgotten the same way, at once.
+    if (!kernel.isEmpty() && forget)
+        m_remote.forgetPassword(address);
+    // It's let go of through folio-cifs, once what it's doing for another
+    // share is done; `then` once this is, with whether it was.
     if (!kernel.isEmpty())
         letGoOfKernel(address, kernel, forget, std::move(then));
     else if (then)
