@@ -759,7 +759,27 @@ FocusScope {
             }
         }
 
-        Item { implicitHeight: 16 }
+        // The gap over the files; over the list, its sort arrows.
+        Item {
+            Layout.fillWidth: true
+            Layout.leftMargin: view.Layout.leftMargin
+            Layout.rightMargin: view.Layout.rightMargin
+            implicitHeight: Math.max(16, sortArrows.implicitHeight + 1)
+            SortArrows {
+                id: sortArrows
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                // Clear of a selected first row's highlight.
+                anchors.bottomMargin: 1
+                visible: pane.viewMode === "list" && !!view.item && backend.folder.count > 0
+                list: pane.viewMode === "list" ? view.item : null
+                orders: pane.sortOrders
+                sortMode: backend.folder.sortMode
+                sizes: !(backend.path.startsWith("plugin:") && backend.path.indexOf("/") < 0)
+                onChosen: (mode) => backend.chooseSort(mode)
+            }
+        }
 
         // Columns, list or grid: each takes the folder's model and keeps the
         // pane's one selection. Loaded by URL so unused views aren't compiled

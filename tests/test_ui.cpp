@@ -5673,6 +5673,92 @@ private slots:
         QTRY_VERIFY(f.pane->property("fileKeys").toBool());
     }
 
+    void theListsSortArrowsSortByTheirColumn()
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("a-small.txt"), "x");
+        write(dir.filePath("b-large.txt"), QByteArray(4096, 'x'));
+        write(dir.filePath("c.txt"), "xx");
+        FolioWindowFixture f(dir.path(), dir.path(), QStringLiteral("list"), QSize(1000, 500), 3);
+        QVERIFY(f.ready);
+        QQuickWindow *window = f.window;
+        Backend *backend = f.backend;
+        backend->chooseSort(QStringLiteral("name"));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("name"));
+        const auto named = [&](const char *name) { return f.pane->findChild<QQuickItem *>(QString::fromLatin1(name)); };
+        QQuickItem *byName = nullptr, *bySize = nullptr, *byDate = nullptr;
+        QTRY_VERIFY((byName = named("sortByName")) && (bySize = named("sortBySize")) && (byDate = named("sortByDate")));
+        const auto arrowOf = [](QQuickItem *column) { return column->findChild<QQuickItem *>(QStringLiteral("sortArrow")); };
+        QVERIFY(arrowOf(byName) && arrowOf(bySize) && arrowOf(byDate));
+        QTRY_VERIFY(bySize->isVisible() && byDate->isVisible());
+        const auto at = [&](QQuickItem *item) {
+            return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
+        };
+        QTest::mouseMove(window, QPoint(window->width() - 2, window->height() - 2));
+
+        // Only the arrow of the column sorting shows, down for A to Z.
+        QTRY_VERIFY(arrowOf(byName)->isVisible());
+        QVERIFY(!arrowOf(bySize)->isVisible());
+        QVERIFY(!arrowOf(byDate)->isVisible());
+        QCOMPARE(arrowOf(byName)->rotation(), 0.0);
+
+        // Each arrow stands over its column: over the pictures beside the
+        // names, the size's end (before the date, its margin and the
+        // spacing) and the date's start.
+        // A list's rows have no QObject parent: found through the items.
+        const std::function<QQuickItem *(QQuickItem *, const char *, const QString &)> itemWith =
+            [&itemWith](QQuickItem *in, const char *prop, const QString &value) -> QQuickItem * {
+            if (in->property(prop).toString() == value)
+                return in;
+            for (QQuickItem *child : in->childItems())
+                if (QQuickItem *found = itemWith(child, prop, value))
+                    return found;
+            return nullptr;
+        };
+        QQuickItem *row = itemWith(f.pane, "path", dir.filePath("b-large.txt"));
+        QVERIFY(row && row->property("metaWidth").isValid());
+        QQuickItem *picture = itemWith(row, "objectName", QStringLiteral("picture"));
+        QVERIFY(picture);
+        const auto middle = [](QQuickItem *item) { return qRound(item->mapToScene(QPointF(item->width() / 2, 0)).x()); };
+        QVERIFY(qAbs(middle(arrowOf(byName)) - middle(picture)) <= 1);
+        QCOMPARE(qRound(arrowOf(bySize)->mapToScene(QPointF(arrowOf(bySize)->width(), 0)).x()),
+                 qRound(row->mapToScene(QPointF(row->width() - 14 - row->property("metaWidth").toInt() - 12 - 12, 0)).x()));
+        QCOMPARE(qRound(arrowOf(byDate)->mapToScene(QPointF(0, 0)).x()),
+                 qRound(row->mapToScene(QPointF(row->width() - 14 - row->property("metaWidth").toInt(), 0)).x()));
+
+        // The mouse over them: the others show too.
+        QTest::mouseMove(window, at(bySize));
+        QTRY_VERIFY(arrowOf(bySize)->isVisible() && arrowOf(byDate)->isVisible());
+
+        // A click on the size: largest first, arrow down; again, smallest
+        // first, arrow up.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(bySize));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("size"));
+        QCOMPARE(arrowOf(bySize)->rotation(), 0.0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(bySize));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("smallest"));
+        QCOMPARE(arrowOf(bySize)->rotation(), 180.0);
+        // The date: newest first, then oldest; the name: A to Z, then Z to A.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(byDate));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("modified"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(byDate));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("oldest"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(byName));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("name"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(byName));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("namedesc"));
+        QCOMPARE(arrowOf(byName)->rotation(), 180.0);
+
+        // Sorted by kind, which has no column: none, the mouse away.
+        backend->chooseSort(QStringLiteral("kind"));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("kind"));
+        QTest::mouseMove(window, QPoint(window->width() - 2, window->height() - 2));
+        QTRY_VERIFY(!arrowOf(byName)->isVisible());
+        QVERIFY(!arrowOf(bySize)->isVisible() && !arrowOf(byDate)->isVisible());
+        backend->chooseSort(QStringLiteral("name"));
+        closeAndFlush(window);
+    }
+
     void sortSaidStaysInsideANarrowPane()
     {
         QTemporaryDir dir;

@@ -89,6 +89,9 @@ Item {
         // One per sort order: a slim arrow on the left (down for the usual
         // direction, up for oldest first), and what it sorts by on the right,
         // kept apart so both read at toolbar size.
+        // The list's sort arrow over a column, the back and forward
+        // buttons' chevron turned down: down for its usual order.
+        case "sort-arrow": return "M6 9l6 6 6-6"
         case "sort-name": return "M6 4v16M3 17l3 3 3-3M12 11l3-7 3 7M13.2 8.4h3.6M12 14h6l-6 6h6"
         case "sort-kind": return "M6 4v16M3 17l3 3 3-3" + circle(16.5, 7.5, 3) + box(13.5, 14, 6, 6, r / 2)
         case "sort-newest": return "M6 4v16M3 17l3 3 3-3" + circle(16.5, 12, 5) + "M16.5 9v3.2l2.2 1.4"
