@@ -5730,10 +5730,19 @@ private slots:
         QTest::mouseMove(window, at(bySize));
         QTRY_VERIFY(arrowOf(bySize)->isVisible() && arrowOf(byDate)->isVisible());
 
-        // A click on the size: largest first, arrow down; again, smallest
-        // first, arrow up.
+        // A click on the size, the keyboard in the sidebar: largest first,
+        // arrow down, and the keyboard back to the files, as a click on a
+        // row brings it; again, smallest first, arrow up.
+        QVERIFY(QMetaObject::invokeMethod(f.sidebar, "focusSidebar"));
+        QTRY_VERIFY(f.sidebar->hasActiveFocus());
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(bySize));
         QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("size"));
+        QTRY_VERIFY(!f.sidebar->hasActiveFocus());
+        QQuickItem *list = row;
+        while (list && !list->inherits("QQuickListView"))
+            list = list->parentItem();
+        QVERIFY(list);
+        QTRY_VERIFY(list->hasActiveFocus());
         QCOMPARE(arrowOf(bySize)->rotation(), 0.0);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(bySize));
         QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("smallest"));
@@ -5748,6 +5757,13 @@ private slots:
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(byName));
         QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("namedesc"));
         QCOMPARE(arrowOf(byName)->rotation(), 180.0);
+        // Pressed by a screen reader, as a button: the same as a click.
+        QAccessibleInterface *pressable = QAccessible::queryAccessibleInterface(byName);
+        QVERIFY(pressable && pressable->actionInterface());
+        pressable->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("name"));
+        backend->chooseSort(QStringLiteral("namedesc"));
+        QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("namedesc"));
 
         // Sorted by kind, which has no column: none, the mouse away.
         backend->chooseSort(QStringLiteral("kind"));

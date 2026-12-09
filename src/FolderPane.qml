@@ -777,7 +777,8 @@ FocusScope {
                 orders: pane.sortOrders
                 sortMode: backend.folder.sortMode
                 sizes: !(backend.path.startsWith("plugin:") && backend.path.indexOf("/") < 0)
-                onChosen: (mode) => backend.chooseSort(mode)
+                // The keyboard comes to this pane, as on a click on a row.
+                onChosen: (mode) => { pane.focusView(); backend.chooseSort(mode) }
             }
         }
 

@@ -52,6 +52,7 @@ Item {
         Layout.fillHeight: true
         Accessible.role: Accessible.Button
         Accessible.name: nextOrder ? nextOrder.tip : next
+        Accessible.onPressAction: arrows.chosen(arrow.next)
 
         Glyph {
             id: glyph
