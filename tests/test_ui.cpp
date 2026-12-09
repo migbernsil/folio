@@ -5738,9 +5738,11 @@ private slots:
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(bySize));
         QTRY_COMPARE(backend->folder()->sortMode(), QStringLiteral("size"));
         QTRY_VERIFY(!f.sidebar->hasActiveFocus());
-        QQuickItem *list = row;
-        while (list && !list->inherits("QQuickListView"))
-            list = list->parentItem();
+        // The list itself, not through a row the re-sort may have recycled.
+        QQuickItem *list = nullptr;
+        for (QQuickItem *item : f.pane->findChildren<QQuickItem *>())
+            if (item->inherits("QQuickListView") && item->property("model").value<QObject *>() == backend->folder())
+                list = item;
         QVERIFY(list);
         QTRY_VERIFY(list->hasActiveFocus());
         QCOMPARE(arrowOf(bySize)->rotation(), 0.0);
